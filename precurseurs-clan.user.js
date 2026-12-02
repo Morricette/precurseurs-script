@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.7
+// @version      0.9.8
 // @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1161,4 +1161,31 @@
   new MutationObserver(() => { clearTimeout(check._t); check._t = setTimeout(check, 1500); })
     .observe(document.body, { childList: true, subtree: true });
   check();
+
+  // Championnat et Duels : infos du clan envoyées au bot (toutes les 30 min au plus, et à chaque changement)
+  const CLAN_KEY = 'precurseurs.clan.v1';
+  async function relayClan() {
+    if (CLE_DU_CLAN === 'A_REMPLIR') return;
+    let last = {};
+    try { last = JSON.parse(localStorage.getItem(CLAN_KEY)) || {}; } catch {}
+    if (Date.now() - (last.at || 0) < 5 * 60 * 1000) return;   // jamais plus d'une lecture toutes les 5 min
+    try {
+      const me = await fetch('/api/me/clan', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+      const slug = me && me.clan && me.clan.slug;
+      if (!slug) return;
+      const j = await fetch('/api/clans/' + encodeURIComponent(slug), { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+      if (!j) return;
+      const clan = { week: j.week, badges: j.badges, palmares: j.palmares, week_end: j.week_end };
+      const sig = JSON.stringify([j.week && j.week.rank, j.week && j.week.index, j.week_end]);
+      const due = sig !== last.sig || Date.now() - (last.sent || 0) > 30 * 60 * 1000;
+      last.at = Date.now();
+      if (due) {
+        const r = await post(BOT_URL.replace(/\/$/, '') + '/api/clan', { cle: CLE_DU_CLAN, clan });
+        if (r && r.ok) { last.sig = sig; last.sent = Date.now(); }
+      }
+      try { localStorage.setItem(CLAN_KEY, JSON.stringify(last)); } catch {}
+    } catch {}
+  }
+  setTimeout(relayClan, 4000);
+  setInterval(relayClan, 10 * 60 * 1000);
 })();
