@@ -1,0 +1,1164 @@
+// ==UserScript==
+// @name         Précurseurs – Édition clan
+// @namespace    precurseurs.wikingdom
+// @version      0.9.6
+// @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
+// @author       Morricette
+// @match        https://wikingdom.com/*
+// @run-at       document-idle
+// @grant        none
+// @inject-into  page
+// @updateURL    https://raw.githubusercontent.com/Morricette/precurseurs-script/main/precurseurs-clan.user.js
+// @downloadURL  https://raw.githubusercontent.com/Morricette/precurseurs-script/main/precurseurs-clan.user.js
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  // ───────────────────────── Réglages ─────────────────────────
+  const STORE_KEY = 'wkAssist.settings.v2';
+  const CACHE_KEY = 'wkAssist.cotes.v2';
+  const PENDING_KEY = 'wkAssist.pending.v1';
+  const DEFAULTS = {
+    badges: true,
+    sellButton: true,
+    fillPrice: true,
+    startRatio: 0.9,          // prix de départ = cote × ratio (valeur générale)
+    ratioByRarity: { C: 0.9, PC: 0.9, R: 0.9, SR: 0.9, UR: 0.95, L: 1.0 },   // ratio par rareté (module 10)
+    duration: '24 h',
+    cacheHours: 24,
+    delayMs: 1500,            // pause entre deux cartes : à peu près le temps d'ouvrir une fiche à la main
+    dealRatio: 0.7,           // bon plan = prix à payer ≤ 70 % de la cote
+    // Modules optionnels (chacun débrayable)
+    modRelist: true,          // 3. « Remettre en vente » les ventes expirées sans offre
+    modAlbum: true,           // 5. « manque à l'album » sur les badges du marché (1 requête de plus par carte vue)
+    modPacks: true,           // 7. cote des cartes à l'ouverture d'un paquet
+    mobileSell: true,         // 1. bouton Vendre toujours visible sur écran tactile
+    hideMineCollection: false, // masquer mes cartes en vente dans la collection
+    hideMineMarket: false,     // masquer mes ventes au marché
+    modTri: true,              // tri intelligent (défausse préparée)
+    triCote: 10,               // cote estimée < X crowns
+    triViewsByRarity: { C: 30, PC: 100, R: 400, SR: 2000, UR: 0, L: 0 },   // lectures < N par rareté ; 0 = rareté exclue
+    triMinAgeDays: 0,          // jamais les cartes acquises depuis moins de N jours (0 = pas de limite)
+    triSkipAlbum: true,        // jamais les cartes qui manquent à un de tes albums
+    unsoldDiscount: 0.10,      // décote par vente échue sans offre
+    unsoldDiscountMax: 0.40,   // plafond cumulé
+    lossAfter: 0,              // autoriser la vente sous le prix d'achat après N invendus (0 = jamais)
+    neverSellKeywords: '',     // mots-clés « ne jamais vendre » (titre + description)
+    neverSellIds: [],          // cartes marquées à la main
+    neverSellRadar: true,      // reprendre aussi les mots-clés du Radar du jeu (cache 24 h)
+    modChain: true,            // onglet Vendre en chaîne
+    chainRarities: { C: false, PC: true, R: true, SR: true, UR: true, L: false },
+    chainMinCote: 10,          // ne pas proposer sous X crowns de cote
+    fabPos: null,              // position du bouton WK { right, bottom }
+    fabLock: false,            // bouton verrouillé (ne se déplace plus)
+  };
+  const RARITIES = ['C', 'PC', 'R', 'SR', 'UR', 'L'];
+  const RARITY_LABEL = { C: 'Commune', PC: 'Peu commune', R: 'Rare', SR: 'Super rare', UR: 'Ultra rare', L: 'Légendaire' };
+  const DURATIONS = ['10 min', '30 min', '1 h', '3 h', '6 h', '12 h', '24 h', '3 jours'];
+  const VIEW_BANDS = { C: [1, 50], PC: [50, 250], R: [250, 1000], SR: [1000, 5000], UR: [5000, 20000], L: [20000, 200000] };
+
+  const loadJSON = (store, key, fallback) => { try { return JSON.parse(store.getItem(key)) ?? fallback; } catch { return fallback; } };
+  const saveJSON = (store, key, v) => { try { store.setItem(key, JSON.stringify(v)); } catch {} };
+  // Édition clan : seulement la cote, les Invendues (revente) et « ne jamais vendre ». Le reste est coupé d'office.
+  const CLAN_OFF = { sellButton: false, modChain: false, modTri: false, modAlbum: false, hideMineCollection: false, hideMineMarket: false, delayMs: 1500 };
+  let settings = { ...DEFAULTS, ...loadJSON(localStorage, STORE_KEY, {}), ...CLAN_OFF };
+
+  // ───────────────────────── Utilitaires ─────────────────────────
+  const fmt = n => Number(n).toLocaleString('fr-FR');
+  const norm = s => (s || '').toString().normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Mots-clés « ne jamais vendre » : les tiens + ceux du Radar du jeu (lecture seule, cache 24 h)
+  const RADAR_KEY = 'wkAssist.radar.v1';
+  let radarWords = (loadJSON(localStorage, RADAR_KEY, null) || {}).words || [];
+  let radarIds = new Set((loadJSON(localStorage, RADAR_KEY, null) || {}).ids || []);
+  async function refreshRadar(force = false) {
+    const c = loadJSON(localStorage, RADAR_KEY, null);
+    if (!force && c && Date.now() - c.at < settings.cacheHours * 3600e3) return;
+    try {
+      const d = await getJSON('/api/radar');
+      const words = new Set(), ids = new Set();
+      // Forme exacte inconnue : on ramasse toute chaîne courte dans les champs plausibles, et tout page_id
+      const walk = (v, key) => {
+        if (v == null) return;
+        if (Array.isArray(v)) { v.forEach(x => walk(x, key)); return; }
+        if (typeof v === 'object') { for (const [k, x] of Object.entries(v)) { if (/^(page_id|pageId)$/.test(k) && Number(x)) ids.add(Number(x)); else walk(x, k); } return; }
+        if (typeof v === 'string' && /^(keyword|keywords|word|words|term|terms|query|q|label|name|title|text|mot|mots)$/i.test(key || '') && v.trim().length >= 2 && v.length <= 60) words.add(v.trim());
+      };
+      walk(d, '');
+      radarWords = [...words]; radarIds = ids;
+      saveJSON(localStorage, RADAR_KEY, { at: Date.now(), words: radarWords, ids: [...ids], raw: JSON.stringify(d).slice(0, 2000) });
+    } catch {}
+  }
+  // Racine : « acteur » couvre acteurs/actrice/actrices ; « serie » couvre série/séries
+  // Variantes de genre et de nombre : acteur → acteur, acteurs, actrice, actrices ; chanteur → chanteuse(s) ; comédien → comédienne(s) ; série → séries
+  const variants = w => {
+    w = norm(w); const out = new Set([w, w + 's']);
+    const pairs = [[/teur$/, ['trice', 'teuse']], [/trice$/, ['teur']], [/teuse$/, ['teur']], [/eur$/, ['euse', 'rice']], [/euse$/, ['eur']], [/ien$/, ['ienne']], [/ienne$/, ['ien']], [/ier$/, ['iere']], [/iere$/, ['ier']], [/if$/, ['ive']], [/ive$/, ['if']], [/eau$/, ['eaux']]];
+    for (const [re, reps] of pairs) if (re.test(w)) for (const r of reps) { const v = w.replace(re, r); out.add(v); out.add(v + 's'); }
+    if (w.endsWith('s')) out.add(w.slice(0, -1));
+    return [...out];
+  };
+  const neverKeywords = () => {
+    const mine = (settings.neverSellKeywords || '').split(/[,;\n]/).map(k => k.trim()).filter(Boolean);
+    const all = settings.neverSellRadar ? mine.concat(radarWords) : mine;
+    return all.map(k => ({ full: norm(k), forms: variants(k) })).filter(k => k.full.length >= 2);
+  };
+  // Carte exclusive de parrainage : ni vendue, ni échangée, ni défaussée (art. 8). Champ exact inconnu : on repère tout indicateur plausible.
+  function isReferral(card) {
+    if (!card) return false;
+    if (/parrain|referral|sponsor/i.test(String(card.acquisition_type || card.source || ''))) return true;
+    for (const [k, v] of Object.entries(card)) if (/parrain|referral|sponsor|exclusi/i.test(k) && v) return true;
+    return false;
+  }
+  function neverSell(card) {
+    if (!card) return false;
+    if (isReferral(card)) return true;
+    if ((settings.neverSellIds || []).includes(card.page_id)) return true;
+    if (settings.neverSellRadar && radarIds.has(card.page_id)) return true;
+    const hay = norm(card.title) + ' ' + norm(card.description) + ' ' + norm(card.intro);
+    const words = hay.split(/[^a-z0-9]+/).filter(Boolean);
+    return neverKeywords().some(k => hay.includes(k.full) || k.forms.some(f => words.includes(f)));
+  }
+  const median = arr => { const a = arr.filter(x => x != null).sort((x, y) => x - y); if (!a.length) return null; const m = a.length >> 1; return a.length % 2 ? a[m] : Math.round((a[m - 1] + a[m]) / 2); };
+  // Observe les appels du jeu (sans les modifier) : activité réseau, et liste du marché affichée (tri/filtres)
+  let gameInflight = 0, lastGameActivity = 0;
+  let lastMarketUrl = null;
+  let marketFeed = { at: 0, byKey: new Map() };
+  const _fetch = window.fetch;
+  window.fetch = function (input, init) {
+    let u = '';
+    try { u = typeof input === 'string' ? input : input.url; } catch {}
+    const isFeed = /\/api\/market\/feed/.test(u);           // long-polling permanent : ne compte pas comme activité
+    if (!isFeed) { gameInflight++; lastGameActivity = Date.now(); }
+    try {
+      if (/\/api\/market\/auctions\?/.test(u) && !/page_id=/.test(u) && !u.includes('__wk')) document.documentElement.toggleAttribute('data-wk-mkt-mine', /scope=mine/.test(u));
+      if (/\/api\/market\/auctions\?/.test(u) && !/scope=mine|page_id=/.test(u)) { const p = new URL(u, location.origin); const next = p.pathname + p.search; if (next !== lastMarketUrl) { lastMarketUrl = next; marketFeed.at = 0; } }
+    } catch {}
+    const done = () => { if (!isFeed) { gameInflight = Math.max(0, gameInflight - 1); lastGameActivity = Date.now(); } };
+    return _fetch.apply(this, arguments).then(r => { done(); return r; }, e => { done(); throw e; });
+  };
+
+  // Une seule requête du script à la fois, et seulement quand le jeu n'est pas lui-même en train de charger
+  // (le navigateur limite les connexions par site : on laisse toujours la priorité à la page).
+  let chain = Promise.resolve();
+  async function waitForQuietNetwork() {
+    for (let i = 0; i < 100; i++) {
+      if (gameInflight === 0 && Date.now() - lastGameActivity > 400 && !document.hidden) return;
+      await sleep(150);
+    }
+  }
+  function getJSON(url) {
+    const run = async () => {
+      await waitForQuietNetwork();
+      const r = await _fetch.call(window, url, { credentials: 'same-origin', headers: { accept: 'application/json' }, priority: 'low' });
+      if (!r.ok) throw new Error(`${r.status} ${url}`);
+      return r.json();
+    };
+    const p = chain.then(run, run);
+    chain = p.catch(() => {});
+    return p;
+  }
+
+  // ───────────────────────── Données (lecture seule) ─────────────────────────
+  const mem = { medians: null, mediansAt: 0, collection: null, collectionAt: 0, mine: null, mineAt: 0 };
+  const cotes = loadJSON(localStorage, CACHE_KEY, {});   // page_id → { at, hist, open }
+  let persistTimer = null;
+  const persistCotes = () => {   // écriture groupée, au plus toutes les 2 s
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => { persistTimer = null; const cutoff = Date.now() - settings.cacheHours * 3600e3; for (const k of Object.keys(cotes)) if (cotes[k].at < cutoff) delete cotes[k]; saveJSON(localStorage, CACHE_KEY, cotes); }, 2000);
+  };
+
+  async function getMedians() {
+    if (mem.medians && Date.now() - mem.mediansAt < 10 * 60e3) return mem.medians;
+    const d = await getJSON('/api/market/data/medians?weeks=12');
+    const out = {};
+    for (const r of d.rarities || []) {
+      const weekly = (r.medians || []).filter(x => x != null);
+      const daily = (r.daily || []).filter(x => x != null);
+      out[r.rarity] = median(daily.slice(-7)) || (weekly.length ? weekly[weekly.length - 1] : 1);
+    }
+    mem.medians = out; mem.mediansAt = Date.now();
+    return out;
+  }
+
+  const COLL_KEY = 'wkAssist.collection.v1';
+  async function getCollection(force = false) {
+    if (!force && mem.collection && Date.now() - mem.collectionAt < 30 * 60e3) return mem.collection;
+    if (!force && !mem.collection) { const c = loadJSON(sessionStorage, COLL_KEY, null); if (c && Date.now() - c.at < 30 * 60e3) { mem.collection = c.stacks; mem.collectionAt = c.at; return c.stacks; } }
+    let stacks = [], after = null, guard = 0;
+    do {
+      const d = await getJSON('/api/collection/stacks?sort=recent' + (after ? `&after=${encodeURIComponent(after)}` : ''));
+      stacks = stacks.concat(d.stacks || []);
+      after = d.next || null;
+      if (!d.stacks || !d.stacks.length) break;
+    } while (after && ++guard < 100);
+    mem.collection = stacks; mem.collectionAt = Date.now();
+    // copie allégée en session (titre, description, rareté, lectures, compteurs) pour les autres pages
+    try { sessionStorage.setItem(COLL_KEY, JSON.stringify({ at: Date.now(), stacks: stacks.map(c => ({ page_id: c.page_id, title: c.title, description: c.description, best_rarity: c.best_rarity, pageviews: c.pageviews, copies: c.copies, on_market: c.on_market, held_copies: c.held_copies, favorite: c.favorite, last_acquired_at: c.last_acquired_at })) })); } catch {}
+    return stacks;
+  }
+
+  // Historique + offres en cours d'une carte : 2 requêtes, mises en cache
+  async function fetchCote(pageId, rarity) {
+    const c = cotes[pageId];
+    if (c && !c.partial && Date.now() - c.at < settings.cacheHours * 3600e3) return c;
+    let hist = null, open = [];
+    try {
+      const s = await getJSON(`/api/market/cards/${pageId}/summary`);
+      const r = (s.rarities || []).find(x => x.rarity === rarity) || (s.rarities || [])[0];
+      if (r) hist = { sales: r.sales, median: r.median, last: r.last_price, lastAt: r.last_at };
+    } catch {}
+    try {
+      const a = await getJSON(`/api/market/auctions?page_id=${pageId}&scope=all&sort=ending`);
+      open = (a.auctions || []).filter(x => x.status === 'active' && x.rarity === rarity)
+        .map(x => ({ price: x.current_bid || x.starting_price, bids: x.bid_count || 0, mine: !!x.is_mine, ends: x.expires_at }));
+    } catch {}
+    // Prix payé pour ton (tes) exemplaire(s) : plancher du prix de départ
+    let paid = null, paidHow = null;
+    try {
+      const d = await getJSON(`/api/collection/cards/${pageId}`);
+      const mine = (d.instances || []).filter(i => i.rarity === rarity);
+      const prices = mine.map(i => i.purchase_price).filter(p => p != null);
+      if (prices.length) { paid = Math.max(...prices); paidHow = 'achat'; }
+      else {
+        // pas de prix direct : dernier prix connu dans la provenance (ex. dernière vente avant import/échange)
+        const prov = mine.flatMap(i => i.provenance || []).filter(p => p.price != null).sort((a, b) => new Date(b.at) - new Date(a.at));
+        if (prov.length) { paid = prov[0].price; paidHow = prov[0].is_me ? 'achat' : 'dernier prix'; }
+      }
+    } catch {}
+    cotes[pageId] = { at: Date.now(), hist, open, paid, paidHow };
+    persistCotes();
+    return cotes[pageId];
+  }
+
+  // Mes ventes + Bilan : historique complet lu page par page au rythme réglé, gardé 24 h (ou jusqu'au bouton « Actualiser »)
+  const MINE_KEY = 'wkAssist.mine.v1';
+  let mineLoading = null;
+  function getMineCached() { return loadJSON(localStorage, MINE_KEY, null); }
+  function mineIsFresh(c) { return c && Date.now() - c.at < settings.cacheHours * 3600e3; }
+  async function getMySales(force = false, onProgress) {
+    const cached = getMineCached();
+    if (!force && mineIsFresh(cached)) return cached;
+    if (mineLoading) return mineLoading;
+    mineLoading = (async () => {
+      let auctions = [], after = null, guard = 0, serverTime = null;
+      do {
+        const d = await getJSON('/api/market/auctions?scope=mine&sort=newest' + (after ? `&after=${encodeURIComponent(after)}` : ''));
+        serverTime = serverTime || d.server_time;
+        const batch = d.auctions || [];
+        auctions = auctions.concat(batch);
+        onProgress && onProgress(auctions.length);
+        after = d.next || null;
+        if (!batch.length) break;
+        // Les pages sont triées des plus récentes aux plus anciennes : dès qu'on dépasse 7 jours de ventes finies, on arrête
+        const oldest = batch[batch.length - 1];
+        if (oldest && oldest.status !== 'active' && Date.now() - new Date(oldest.expires_at).getTime() > 7 * 86400e3) break;
+        if (after) await sleep(settings.delayMs);
+      } while (after && ++guard < 60);
+      const keep = ['id', 'page_id', 'title', 'rarity', 'status', 'starting_price', 'current_bid', 'min_next_bid', 'bid_count', 'final_price', 'winner_is_me', 'is_mine', 'created_at', 'expires_at', 'closed_at', 'pageviews'];
+      const slim = auctions.map(a => Object.fromEntries(keep.filter(k => a[k] !== undefined).map(k => [k, a[k]])));
+      const out = { auctions: slim, serverTime, at: Date.now() };
+      saveJSON(localStorage, MINE_KEY, out);
+      return out;
+    })();
+    try { return await mineLoading; } finally { mineLoading = null; }
+  }
+  const sinceStr = at => { const m = Math.round((Date.now() - at) / 60e3); return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : m < 1440 ? `il y a ${Math.floor(m / 60)} h` : `il y a ${Math.floor(m / 1440)} j`; };
+  function refreshBar(body, at, tab) {
+    const bar = document.createElement('p'); bar.className = 'wk-muted wk-refresh';
+    bar.innerHTML = `Calculé ${sinceStr(at)} · se recalcule tout seul après ${settings.cacheHours} h (tes ventes faites entre-temps n'y sont pas encore) <button class="wk-mini" type="button">Actualiser maintenant</button>`;
+    bar.querySelector('button').onclick = async () => {
+      body.innerHTML = `<p class="wk-muted">Lecture de l'historique au rythme réglé (${settings.delayMs} ms par page)… <span id="wk-prog">0</span> vente(s) lues.</p>`;
+      const prog = () => body.querySelector('#wk-prog');
+      await getMySales(true, n => { const el = prog(); if (el) el.textContent = n; });
+      if (document.body.contains(body)) openPanel(tab);
+    };
+    body.prepend(bar);
+  }
+
+  // ───────────────────────── Estimation ─────────────────────────
+  function viewsFactor(rarity, views) {
+    const [lo, hi] = VIEW_BANDS[rarity] || [1, 100];
+    const v = Math.max(views || 1, 1);
+    const pos = (Math.log(v) - Math.log(lo)) / (Math.log(hi) - Math.log(lo));
+    return 0.8 + 0.5 * Math.min(1, Math.max(0, pos));
+  }
+
+  /**
+   * Ordre de priorité :
+   *  1. historique de la carte (médiane pondérée vers la dernière vente) ;
+   *  2. offres en cours sur la même carte (on ne se met pas au-dessus d'un exemplaire concurrent sans offre) ;
+   *  3. médiane de la rareté × facteur lectures, en dernier recours.
+   */
+  function unsoldCount(pageId) {
+    const c = getMineCached(); if (!c) return 0;
+    const now = Date.now();
+    return (c.auctions || []).filter(a => a.page_id === pageId && a.status !== 'active' && !a.final_price && new Date(a.expires_at).getTime() <= now).length;
+  }
+  function estimate(card, medians, cote) {
+    const rarity = card.rarity || card.best_rarity;
+    const rarMed = medians[rarity] || 1;
+    const fallback = Math.round(rarMed * viewsFactor(rarity, card.pageviews));
+    let est, basis, detail;
+    const h = cote?.hist;
+    if (h && h.sales >= 2 && h.median) {
+      est = Math.round((h.median * 2 + (h.last || h.median)) / 3);
+      basis = `${h.sales} ventes`; detail = `Historique : médiane ${fmt(h.median)}, dernière ${fmt(h.last)} (${h.sales} ventes)`;
+    } else if (h && h.sales === 1 && h.last) {
+      est = Math.round((h.last + fallback) / 2);
+      basis = '1 vente'; detail = `1 vente connue à ${fmt(h.last)}, moyennée avec la médiane ${RARITY_LABEL[rarity].toLowerCase()} (${fmt(fallback)})`;
+    } else {
+      est = fallback;
+      basis = 'rareté'; detail = `Aucune vente connue : médiane ${RARITY_LABEL[rarity].toLowerCase()} ${fmt(rarMed)} × lectures ${viewsFactor(rarity, card.pageviews).toFixed(2)}`;
+    }
+    const others = (cote?.open || []).filter(o => !o.mine);
+    let openNote = '';
+    if (others.length) {
+      const cheapest = Math.min(...others.map(o => o.price));
+      openNote = ` · ${others.length} offre(s) en cours, la moins chère à ${fmt(cheapest)}`;
+      if (cheapest < est) { est = Math.max(1, Math.round((est + cheapest) / 2)); detail += `. Ramenée vers l'exemplaire concurrent à ${fmt(cheapest)}`; }
+      basis += ` · ${others.length} en vente`;
+    }
+    est = Math.max(1, est);
+    // Décote d'invendu : chaque vente échue sans offre sur cette carte baisse la proposition
+    const fails = card.page_id ? unsoldCount(card.page_id) : 0;
+    let failNote = '';
+    if (fails > 0 && settings.unsoldDiscount > 0) {
+      const disc = Math.min(settings.unsoldDiscountMax, fails * settings.unsoldDiscount);
+      est = Math.max(1, Math.round(est * (1 - disc)));
+      failNote = ` · ${fails} invendu(s) : −${Math.round(disc * 100)} %`;
+    }
+    const ratio = (settings.ratioByRarity && settings.ratioByRarity[rarity]) || settings.startRatio;
+    let start = Math.max(1, Math.round(est * ratio));
+    // Planchers : jamais sous le dernier prix de vente de la carte, ni sous ce que tu as payé
+    let floorNote = '';
+    const floors = [];
+    if (h && h.last && fails === 0) floors.push({ v: h.last, why: `dernière vente ${fmt(h.last)}` });   // après un invendu, la dernière vente n'est plus un plancher
+    const lossAllowed = settings.lossAfter > 0 && fails >= settings.lossAfter;
+    if (cote?.paid && !lossAllowed) floors.push({ v: cote.paid, why: `${cote.paidHow === 'achat' ? 'ton achat' : 'dernier prix'} ${fmt(cote.paid)}` });
+    if (cote?.paid && lossAllowed) failNote += ` · vente à perte autorisée (${fails} invendus)`;
+    const top = floors.sort((a, b) => b.v - a.v)[0];
+    if (top && start < top.v) { start = top.v; floorNote = ` · plancher : ${top.why}`; if (est < top.v) est = top.v; }
+    return { estimate: est, start, basis, detail: detail + openNote + failNote + floorNote, open: others.length, floored: !!floorNote, fails };
+  }
+
+  // ───────────────────────── Styles ─────────────────────────
+  const css = `
+  .wk-badge{position:absolute;z-index:5;left:8px;bottom:8px;background:#0b1a2e;color:#f5d36b;border:1px solid #f5d36b66;border-radius:999px;padding:2px 8px;font:600 12px/1.4 system-ui,sans-serif;pointer-events:none;box-shadow:0 1px 4px #0008;max-width:70%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .wk-badge[data-tone=good]{color:#7be3a6;border-color:#7be3a666}
+  .wk-badge[data-tone=high]{color:#ff8a8a;border-color:#ff8a8a66}
+  .wk-badge[data-tone=maybe]{color:#ffc46b;border-color:#ffc46b66}
+  .wk-toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);z-index:10001;background:#0f2140;color:#e8e3d6;border:1px solid #f5d36b66;border-radius:12px;padding:8px 14px;font:13px system-ui,sans-serif;box-shadow:0 6px 20px #000a}
+  .wk-badge[data-tone=album]{color:#a6d4fa;border-color:#a6d4fa66}
+  html[data-wk-hide-coll] li.pfc-tile[data-wk-mine]{display:none !important}
+  html[data-wk-hide-market]:not([data-wk-mkt-mine]) li.pfm-lot[data-wk-mine],
+  html[data-wk-hide-market]:not([data-wk-mkt-mine]) li.pfm-lot:has(.pfm-lot__state[data-kind=mine]){display:none !important}
+  .wk-fab{touch-action:none;user-select:none}
+  .wk-fab[data-dragging]{opacity:.8;cursor:grabbing}
+  .wk-tri-pick{outline:2px solid #ff8a8a;outline-offset:-2px}
+  li.pfm-lot .wk-badge{max-width:92%}
+  .wk-badge[data-tone=loading]{opacity:.6}
+  .wk-badge small{opacity:.75;font-weight:400}
+  .wk-sell{position:absolute;z-index:6;right:8px;bottom:8px;background:#f5d36b;color:#0b1a2e;border:0;border-radius:999px;padding:3px 10px;font:800 12px/1.4 system-ui,sans-serif;cursor:pointer;box-shadow:0 1px 4px #0008;opacity:0;transition:opacity .15s}
+  li.pfc-tile:hover .wk-sell,.wk-sell:focus{opacity:1}
+  html[data-wk-touch] .wk-sell{opacity:1}
+  @media (max-width:900px){
+    .wk-fab{right:12px;bottom:84px;width:42px;height:42px}
+    .wk-panel{left:0 !important;right:0 !important;bottom:0 !important;top:auto;width:100vw !important;max-width:100vw !important;max-height:88vh;border-radius:16px 16px 0 0;box-sizing:border-box}
+    .wk-panel header{flex-wrap:wrap}
+    .wk-row{grid-template-columns:1fr auto;row-gap:2px}
+    .wk-row .n{text-align:left}
+    .wk-badge{font-size:11px;padding:1px 6px}
+    .wk-review{top:auto;bottom:0;left:0;transform:none;max-width:100vw;border-radius:14px 14px 0 0;flex-wrap:wrap}
+  }
+  .wk-sell[disabled]{opacity:.4;cursor:default}
+  .wk-note{margin:8px 0 0;padding:8px 10px;border-radius:10px;background:#f5d36b14;border:1px solid #f5d36b44;color:#e8e3d6;font:13px/1.45 system-ui,sans-serif}
+  .wk-note b{color:#f5d36b}
+  .wk-note button{margin-left:8px;background:#f5d36b;color:#0b1a2e;border:0;border-radius:8px;padding:3px 8px;font-weight:700;cursor:pointer}
+  .wk-fab{position:fixed;right:18px;bottom:18px;z-index:9999;width:46px;height:46px;border-radius:50%;background:#f5d36b;color:#0b1a2e;border:0;font:800 15px system-ui,sans-serif;box-shadow:0 4px 14px #0008;cursor:pointer}
+  .wk-panel{position:fixed;right:18px;bottom:74px;z-index:9999;width:min(560px,calc(100vw - 36px));max-height:min(78vh,760px);display:flex;flex-direction:column;background:#0f2140;color:#e8e3d6;border:1px solid #ffffff22;border-radius:16px;box-shadow:0 10px 40px #000a;font:14px/1.45 system-ui,sans-serif}
+  .wk-panel header{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #ffffff14;align-items:center}
+  .wk-panel header button{background:transparent;color:#e8e3d6;border:1px solid #ffffff22;border-radius:999px;padding:5px 11px;cursor:pointer}
+  .wk-panel header button[aria-pressed=true]{background:#f5d36b;color:#0b1a2e;border-color:#f5d36b;font-weight:700}
+  .wk-panel header .wk-x{margin-left:auto;border:0;font-size:18px}
+  .wk-body{overflow:auto;padding:12px}
+  .wk-row{display:grid;grid-template-columns:1fr auto auto auto;gap:10px;align-items:center;padding:7px 4px;border-bottom:1px solid #ffffff10}
+  .wk-row .t{font-weight:600}.wk-row .d{opacity:.65;font-size:12px}.wk-row .n{text-align:right;white-space:nowrap}
+  .wk-row a{color:#f5d36b;text-decoration:none;white-space:nowrap}
+  .wk-pill{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;background:#ffffff14;margin-right:6px}
+  .wk-pill[data-r=C]{background:#2ec27e33;color:#9be6c0}.wk-pill[data-r=PC]{background:#3fa7f533;color:#a6d4fa}.wk-pill[data-r=R]{background:#9b6bff33;color:#cdb7ff}.wk-pill[data-r=SR]{background:#ff5fa233;color:#ffb3d3}.wk-pill[data-r=UR]{background:#ff9f2e33;color:#ffd199}.wk-pill[data-r=L]{background:#f5d36b33;color:#f5d36b}
+  .wk-set label{display:block;margin:8px 0}
+  .wk-set input[type=number],.wk-set select{background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:6px}
+  .wk-set .chk{display:flex;gap:6px;align-items:center;margin:6px 0}
+  .wk-btn{background:#f5d36b;color:#0b1a2e;border:0;border-radius:10px;padding:8px 14px;font-weight:700;cursor:pointer}
+  .wk-btn.line{background:transparent;color:#e8e3d6;border:1px solid #ffffff33}
+  .wk-muted{opacity:.7;font-size:12px}
+  .wk-stats{display:flex;gap:14px;flex-wrap:wrap;margin:4px 0 12px}
+  .wk-stats div{background:#ffffff0c;border-radius:10px;padding:8px 12px}
+  .wk-stats b{display:block;font-size:18px;color:#f5d36b}
+  .wk-bars{display:flex;gap:4px;align-items:flex-end;height:90px;margin:6px 0 10px}
+  .wk-bars div{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;font-size:9px;opacity:.85}
+  .wk-bars i{display:block;width:100%;min-height:2px;background:#f5d36b;border-radius:3px 3px 0 0}
+  .wk-bars span{margin-top:3px;white-space:nowrap}
+  .wk-ratios{display:flex;flex-wrap:wrap;gap:8px}
+  .wk-ratios label{display:inline-flex;align-items:center;gap:4px;margin:0}
+  .wk-ratios input{width:64px}
+  .wk-refresh{margin:0 0 8px;padding:6px 8px;border-radius:8px;background:#ffffff0a;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .wk-panel h4{margin:14px 0 6px;color:#f5d36b;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+  `;
+  const style = document.createElement('style'); style.textContent = css; document.head.appendChild(style);
+
+  // ───────────────────────── Cartes visibles : badge + bouton Vendre ─────────────────────────
+  let collectionByPage = new Map();
+  let titleToCard = new Map();
+  const queue = [];           // tuiles visibles en attente de cote détaillée
+  let pumping = false;
+
+  const io = new IntersectionObserver(entries => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      io.unobserve(en.target);
+      queue.push(en.target);
+    }
+    pump();
+  }, { rootMargin: '200px' });
+
+  async function pump() {
+    if (pumping) return; pumping = true;
+    try {
+      const medians = await getMedians();
+      while (queue.length) {
+        const li = queue.shift();
+        if (!document.body.contains(li)) continue;
+        const id = Number(li.dataset.page);
+        const rarity = li.querySelector('[data-rarity]')?.dataset.rarity;
+        const card = collectionByPage.get(id) || tileCard(li);
+        const fresh = cotes[id] && !cotes[id].partial && Date.now() - cotes[id].at < settings.cacheHours * 3600e3;
+        const cote = await fetchCote(id, rarity);
+        paintTile(li, estimate(card, medians, cote));
+        if (!fresh) await sleep(settings.delayMs);
+      }
+    } catch {} finally { pumping = false; if (queue.length) pump(); }
+  }
+
+  function tileCard(li) {
+    return {
+      page_id: Number(li.dataset.page),
+      best_rarity: li.querySelector('[data-rarity]')?.dataset.rarity,
+      pageviews: Number((li.querySelector('.pfc-views strong')?.textContent || '0').replace(/\D/g, '')),
+      title: li.querySelector('.ec-name')?.textContent?.trim(),
+    };
+  }
+
+  function paintTile(li, e) {
+    const b = li.querySelector('.wk-badge'); if (!b) return;
+    b.dataset.tone = e.open ? 'good' : 'neutral';
+    b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${e.basis}${e.floored ? ' · plancher' : ''}</small>`;
+    b.title = e.detail;
+    li.dataset.wkStart = e.start;
+    li.dataset.wkEst = e.estimate;
+    li.dataset.wkEstimate = JSON.stringify(e);
+    const s = li.querySelector('.wk-sell'); if (s) { s.disabled = false; s.textContent = `Vendre ${fmt(e.start)}`; }
+  }
+
+  async function decorateTiles() {
+    const medians = await getMedians().catch(() => null);
+    if (!medians) return;
+
+    for (const li of document.querySelectorAll('li.pfc-tile[data-page]:not([data-wk])')) {
+      li.setAttribute('data-wk', '1');
+      const id = Number(li.dataset.page);
+      const card = collectionByPage.get(id) || tileCard(li);
+      const host = li.querySelector('.pfc-tile__hit') || li;
+      host.style.position = host.style.position || 'relative';
+      if (settings.badges) {
+        const b = document.createElement('span');
+        b.className = 'wk-badge'; b.dataset.tone = 'loading';
+        const quick = estimate(card, medians, cotes[id]);
+        b.innerHTML = `≈ ${fmt(quick.estimate)} <small>cr · ${cotes[id] ? quick.basis : '…'}</small>`;
+        b.title = quick.detail;
+        host.appendChild(b);
+      }
+      const onMarket = (collectionByPage.get(id)?.on_market || 0) > 0 || /En vente/.test(li.querySelector('.pfc-tile__info')?.textContent || '');
+      if (onMarket) li.setAttribute('data-wk-mine', '1');
+      const protectedCard = neverSell(collectionByPage.get(id) || card);
+      if (protectedCard) li.setAttribute('data-wk-never', '1');
+      if (settings.sellButton && !onMarket && !protectedCard) {
+        const s = document.createElement('button');
+        s.type = 'button'; s.className = 'wk-sell'; s.textContent = 'Vendre…'; s.disabled = !cotes[id];
+        s.title = 'Ouvre la fiche avec le formulaire de vente prêt (prix et durée remplis). Le clic « Mettre en vente » reste à toi.';
+        s.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); let e = null; try { e = JSON.parse(li.dataset.wkEstimate || 'null'); } catch {} prepareSale(id, Number(li.dataset.wkStart) || null, e); });
+        li.appendChild(s);
+      }
+      io.observe(li);
+    }
+
+    // Marché : li.pfm-lot — bons plans d'achat (analyse des cartes visibles, au rythme réglé)
+    for (const li of document.querySelectorAll('li.pfm-lot:not([data-wk])')) {
+      li.setAttribute('data-wk', '1');
+      if (li.querySelector('.pfm-lot__state[data-kind=mine]')) li.setAttribute('data-wk-mine', '1');
+      if (!settings.badges) continue;
+      const host = li.querySelector('.pfm-lot__card') || li;
+      host.style.position = host.style.position || 'relative';
+      const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
+      b.innerHTML = `<small>…</small>`;
+      host.appendChild(b);
+      ioMarket.observe(li);
+    }
+  }
+
+  // ───────────────────────── Marché : bons plans ─────────────────────────
+  const marketQueue = []; let marketPumping = false;
+
+  // Le jeu charge déjà cette liste ; on la relit (1 requête, cache 60 s) pour retrouver l'id et le prix courant d'une tuile
+  async function getMarketFeed() {
+    if (Date.now() - marketFeed.at < 60e3) return marketFeed.byKey;
+    const byKey = new Map();
+    // Même liste que celle que la page vient de charger (tri, rareté, recherche compris) : on note l'URL au passage
+    const url = lastMarketUrl || '/api/market/auctions?scope=all&sort=newest';
+    try {
+      const d = await getJSON(url);
+      for (const a of d.auctions || []) {
+        const k = norm(a.title) + '|' + a.rarity;
+        const prev = byKey.get(k);
+        // plusieurs exemplaires de la même carte : on garde le moins cher à payer maintenant
+        const pay = a => a.current_bid != null ? (a.min_next_bid || a.current_bid) : a.starting_price;
+        if (!prev || pay(a) < pay(prev)) byKey.set(k, a);
+      }
+    } catch {}
+    marketFeed = { at: Date.now(), byKey };
+    return byKey;
+  }
+
+  const ioMarket = new IntersectionObserver(entries => {
+    for (const en of entries) { if (!en.isIntersecting) continue; ioMarket.unobserve(en.target); marketQueue.push(en.target); }
+    pumpMarket();
+  }, { rootMargin: '100px' });
+
+  async function pumpMarket() {
+    if (marketPumping) return; marketPumping = true;
+    try {
+      const medians = await getMedians();
+      while (marketQueue.length) {
+        const li = marketQueue.shift();
+        if (!document.body.contains(li)) continue;
+        const feed = await getMarketFeed();
+        const rarity = li.querySelector('[data-rarity]')?.dataset.rarity;
+        const title = li.querySelector('.ec-name')?.textContent?.trim();
+        const a = feed.get(norm(title) + '|' + rarity);
+        const b = li.querySelector('.wk-badge'); if (!b) continue;
+        if (!a) { b.dataset.tone = 'neutral'; b.innerHTML = `<small>cote indisponible</small>`; continue; }
+        if (a.is_mine) li.setAttribute('data-wk-mine', '1');
+        const fresh = cotes[a.page_id] && Date.now() - cotes[a.page_id].at < settings.cacheHours * 3600e3;
+        const cote = await fetchMarketCote(a.page_id, rarity);
+        const e = estimate({ ...a, rarity }, medians, cote);
+        e.detail = e.detail.replace(/ · plancher : [^·]*$/, '');   // côté achat, pas de plancher
+        const albumNames = (settings.modAlbum && !a.owned) ? await albumsMissing(a.page_id) : [];
+        paintLot(li, a, e, albumNames);
+        if (!fresh) await sleep(settings.delayMs);
+      }
+    } catch {} finally { marketPumping = false; if (marketQueue.length) pumpMarket(); }
+  }
+
+  // Côté achat, seul l'historique compte (pas de prix d'achat, pas de plancher) : 1 requête par carte
+  async function fetchMarketCote(pageId, rarity) {
+    const c = cotes[pageId];
+    if (c && Date.now() - c.at < settings.cacheHours * 3600e3) return { hist: c.hist, open: [] };
+    let hist = null;
+    try {
+      const s = await getJSON(`/api/market/cards/${pageId}/summary`);
+      const r = (s.rarities || []).find(x => x.rarity === rarity) || (s.rarities || [])[0];
+      if (r) hist = { sales: r.sales, median: r.median, last: r.last_price, lastAt: r.last_at };
+    } catch {}
+    cotes[pageId] = { at: Date.now(), hist, open: [], paid: null, paidHow: null, partial: true };
+    persistCotes();
+    return { hist, open: [] };
+  }
+
+  // Module 5 : la carte manque-t-elle à un de tes albums ? (cache 24 h, 1 requête, seulement si activé)
+  const albumCache = loadJSON(localStorage, 'wkAssist.albums.v1', {});
+  async function albumsMissing(pageId) {
+    const c = albumCache[pageId];
+    if (c && Date.now() - c.at < settings.cacheHours * 3600e3) return c.names;
+    let names = [];
+    try {
+      const d = await getJSON('/api/albums/by-card?page_ids=' + pageId);
+      // l'API renvoie les albums qui contiennent la carte (déjà rangée) ou l'attendent (« waiting »)
+      names = ((d.cards && d.cards[pageId]) || []).filter(a => a.waiting).map(a => a.title);
+      var all = ((d.cards && d.cards[pageId]) || []).map(a => a.title);
+    } catch {}
+    albumCache[pageId] = { at: Date.now(), names, all: all || [] };
+    saveJSON(localStorage, 'wkAssist.albums.v1', albumCache);
+    return names;
+  }
+  // Même chose par lots de 100 (une requête par lot, au rythme réglé) ; onProgress(fait, total)
+  async function albumsForMany(pageIds, onProgress) {
+    const fresh = id => albumCache[id] && albumCache[id].all && Date.now() - albumCache[id].at < settings.cacheHours * 3600e3;
+    const missing = pageIds.filter(id => !fresh(id));
+    for (let i = 0; i < missing.length; i += 100) {
+      const chunk = missing.slice(i, i + 100);
+      try {
+        const d = await getJSON('/api/albums/by-card?page_ids=' + chunk.join(','));
+        for (const id of chunk) { const list = (d.cards && d.cards[id]) || []; albumCache[id] = { at: Date.now(), names: list.filter(a => a.waiting).map(a => a.title), all: list.map(a => a.title) }; }
+      } catch { for (const id of chunk) albumCache[id] = { at: Date.now(), names: [], all: [] }; }
+      saveJSON(localStorage, 'wkAssist.albums.v1', albumCache);
+      onProgress && onProgress(Math.min(i + 100, missing.length), missing.length);
+      if (i + 100 < missing.length) await sleep(settings.delayMs);
+    }
+  }
+  const inAnyAlbum = id => !!((albumCache[id] || {}).all || []).length || !!((albumCache[id] || {}).names || []).length;
+
+  // Module 6 : mémoire des lots analysés à l'écran (pas de balayage), pour l'onglet Bons plans
+  const seenDeals = new Map();   // auction id → { a, e, pay, ratio, at }
+
+  function paintLot(li, a, e, albumNames = []) {
+    const b = li.querySelector('.wk-badge'); if (!b) return;
+    const pay = a.current_bid != null ? (a.min_next_bid || a.current_bid) : a.starting_price;
+    seenDeals.set(a.id, { a, e, pay, ratio: pay / e.estimate, albumNames, at: Date.now() });
+    const ratio = pay / e.estimate;
+    const pct = Math.round((1 - ratio) * 100);
+    const margin = e.estimate - pay;
+    const reliable = !/rareté/.test(e.basis);
+    const minsLeft = Math.round((new Date(a.expires_at).getTime() - Date.now()) / 60e3);
+    let tone = 'neutral', label;
+    if (ratio <= settings.dealRatio && reliable) { tone = 'good'; label = `Bon plan −${pct}%`; }
+    else if (ratio <= settings.dealRatio) { tone = 'maybe'; label = `−${pct}% ?`; }
+    else if (ratio > 1.5) { tone = 'high'; label = `+${Math.round((ratio - 1) * 100)}%`; }
+    else label = `cote ${fmt(e.estimate)}`;
+    const flags = [];
+    if (a.owned) flags.push('déjà possédée');
+    if (a.is_mine) flags.push('ta vente');
+    if (albumNames.length) flags.push(`manque à « ${albumNames[0]} »${albumNames.length > 1 ? ` +${albumNames.length - 1}` : ''}`);
+    if (minsLeft >= 0 && minsLeft <= 10 && !a.bid_count) flags.push(`finit dans ${minsLeft} min`);
+    if (albumNames.length && tone === 'neutral') tone = 'album';
+    b.dataset.tone = tone;
+    b.innerHTML = `${label} <small>· cote ${fmt(e.estimate)}${margin > 0 ? ` · +${fmt(margin)}` : ''}${flags.length ? ' · ' + flags.join(' · ') : ''}</small>`;
+    b.title = `À payer maintenant : ${fmt(pay)} crowns${a.bid_count ? ` (${a.bid_count} offre(s))` : ' (prix de départ)'} · cote ${fmt(e.estimate)} (${e.basis}${reliable ? '' : ' — peu fiable'}) · ${e.detail}`;
+  }
+
+  // ───────────────────────── Préparer une vente (tu valides) ─────────────────────────
+  function prepareSale(pageId, start, e) {
+    saveJSON(sessionStorage, PENDING_KEY, { pageId, start, e: e || null, at: Date.now() });
+    const onCard = Number(new URLSearchParams(location.search).get('carte')) === pageId;
+    if (onCard) { openSellFormOrSkip(); return; }
+    // Ouvre la fiche via le bouton du jeu (navigation interne, pas de rechargement) ; sinon par l'URL
+    const hit = document.querySelector(`li.pfc-tile[data-page="${pageId}"] .pfc-tile__hit`);
+    if (hit) { hit.click(); openSellFormOrSkip(); } else { location.href = `/collection?carte=${pageId}`; }
+  }
+
+  async function openSellForm() {
+    for (let i = 0; i < 40; i++) {
+      if (document.querySelector('form.pff-sell')) return true;
+      const btn = [...document.querySelectorAll('button')].find(b => /Vendre cet exemplaire/i.test(b.textContent));
+      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') { btn.click(); return true; }
+      await sleep(150);
+    }
+    return false;
+  }
+  // Pendant une chaîne : si la carte ne peut pas être mise en vente (pas de bouton au bout de ~6 s), on passe à la suivante
+  async function openSellFormOrSkip() {
+    const ok = await openSellForm();
+    if (!ok && loadJSON(sessionStorage, REVIEW_KEY, null)) { toast('Cette carte ne peut pas être mise en vente : carte suivante.'); chainAdvance('kept'); }
+  }
+  function toast(msg) {
+    const t = document.createElement('div'); t.className = 'wk-toast'; t.textContent = msg; document.body.appendChild(t);
+    setTimeout(() => t.remove(), 3500);
+  }
+
+  function setReactInput(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, String(value));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  async function decorateSellForm(form) {
+    if (form.dataset.wk) return;
+    form.dataset.wk = '1';
+    const input = form.querySelector('input[placeholder="Ton prix"], .pff-stepper input');
+    if (!input) return;
+    const pageId = Number(new URLSearchParams(location.search).get('carte')) || null;
+    const rarityTxt = (form.getAttribute('aria-label') || '').match(/exemplaire (.+)$/)?.[1];
+    const rarity = RARITIES.find(r => norm(RARITY_LABEL[r]) === norm(rarityTxt)) || null;
+    const pending = loadJSON(sessionStorage, PENDING_KEY, null);
+    const fromButton = pending && pending.pageId === pageId && Date.now() - pending.at < 60e3;
+    if (fromButton) sessionStorage.removeItem(PENDING_KEY);
+
+    const note = document.createElement('div');
+    note.className = 'wk-note'; note.textContent = 'Calcul de la cote…';
+    form.querySelector('.pff-field')?.appendChild(note);
+
+    // Durée
+    if (fromButton) {
+      const seg = form.querySelector('.pf-seg');
+      const b = seg && [...seg.querySelectorAll('button')].find(x => x.textContent.trim() === settings.duration);
+      if (b && b.getAttribute('aria-pressed') !== 'true') b.click();
+    }
+
+    try {
+      let e;
+      if (fromButton && pending.e) {
+        e = pending.e;   // prix déjà calculé dans la liste : aucune requête
+      } else {
+        const medians = await getMedians();
+        const coll = mem.collection || (await getCollection());
+        const card = (pageId && coll.find(c => c.page_id === pageId)) || null;
+        if (!card) { note.textContent = 'Carte introuvable dans ta collection.'; return; }
+        const cote = await fetchCote(pageId, rarity || card.best_rarity);
+        e = estimate({ ...card, rarity: rarity || card.best_rarity }, medians, cote);
+      }
+      const mineHist = (getMineCached()?.auctions || []).filter(a => a.page_id === pageId && a.status !== 'active').sort((x, y) => new Date(y.expires_at) - new Date(x.expires_at)).slice(0, 6);
+      const soldStr = mineHist.filter(a => a.final_price).map(a => fmt(a.final_price)).join(', ');
+      const unsoldStr = mineHist.filter(a => !a.final_price).map(a => fmt(a.starting_price)).join(', ');
+      const histLine = (soldStr || unsoldStr) ? `<br><span class="wk-muted">Tes ventes de cette carte : ${soldStr ? `vendue ${soldStr}` : 'jamais vendue'}${unsoldStr ? ` · invendue à ${unsoldStr}` : ''}.</span>` : '';
+      const isNever = (settings.neverSellIds || []).includes(pageId);
+      note.innerHTML = `Cote <b>${fmt(e.estimate)} crowns</b> (${e.basis}) · départ conseillé <b>${fmt(e.start)}</b> <button type="button" data-act="apply">Appliquer</button> <button type="button" data-act="never" class="wk-btn line" style="padding:3px 8px;font-size:12px">${isNever ? 'Autoriser la vente' : 'Ne jamais vendre'}</button><br><span class="wk-muted">${e.detail}. Relis, puis clique « Mettre en vente ».</span>${histLine}`;
+      const apply = () => setReactInput(input, e.start);
+      note.querySelector('[data-act=apply]').addEventListener('click', apply);
+      note.querySelector('[data-act=never]').addEventListener('click', () => {
+        const ids = new Set(settings.neverSellIds || []); const adding = !ids.has(pageId);
+        adding ? ids.add(pageId) : ids.delete(pageId); settings.neverSellIds = [...ids]; saveJSON(localStorage, STORE_KEY, settings);
+        // En pleine chaîne (Vendre en chaîne / Invendues) : marquer « ne jamais vendre » fait passer à la carte suivante
+        if (adding && loadJSON(sessionStorage, REVIEW_KEY, null)) { [...form.querySelectorAll('button')].find(x => x.textContent.trim() === 'Annuler')?.click(); chainAdvance('kept'); return; }
+        form.dataset.wk = ''; note.remove(); decorateSellForm(form);
+      });
+      if ((settings.fillPrice || fromButton) && !input.value) apply();
+      if (fromButton) form.querySelector('button[type=submit]')?.focus();
+    } catch (err) {
+      note.textContent = 'Cote indisponible (' + err.message + ').';
+    }
+  }
+
+  // ───────────────────────── Panneau : Mes ventes / Réglages ─────────────────────────
+  let panel = null, activeTab = 'invendues';
+
+  function openPanel(tab) {
+    activeTab = tab || activeTab;
+    const tabs = settings.modRelist ? [['invendues', 'Invendues'], ['reglages', 'Réglages']] : [['reglages', 'Réglages']];
+    if (!panel) {
+      panel = document.createElement('div'); panel.className = 'wk-panel';
+      panel.innerHTML = `<header></header><div class="wk-body"></div>`;
+      if (settings.fabPos && innerWidth > 900) { panel.style.right = Math.max(8, Math.min(innerWidth - 580, settings.fabPos.right)) + 'px'; panel.style.bottom = Math.max(8, Math.min(innerHeight - 260, settings.fabPos.bottom + 56)) + 'px'; }
+      document.body.appendChild(panel);
+    }
+    const header = panel.querySelector('header');
+    header.innerHTML = tabs.map(([k, l]) => `<button data-tab="${k}">${l}</button>`).join('') + `<button class="wk-x" title="Fermer">×</button>`;
+    header.querySelector('.wk-x').onclick = () => { panel.remove(); panel = null; };
+    header.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => openPanel(b.dataset.tab));
+    if (!tabs.some(([k]) => k === activeTab)) activeTab = tabs[0][0];
+    header.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === activeTab));
+    const body = panel.querySelector('.wk-body');
+    body.innerHTML = '<p class="wk-muted">Chargement…</p>';
+    ({ ventes: renderVentes, invendues: renderUnsold, chaine: renderChain, tri: renderTri, reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+  }
+
+  const leftStr = (a, now) => { const m = Math.max(0, Math.round((new Date(a.expires_at).getTime() - now) / 60e3)); return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60}` : `${Math.floor(m / 1440)} j`; };
+
+  async function renderVentes(body) {
+    if (!mineIsFresh(getMineCached())) body.innerHTML = `<p class="wk-muted">Première lecture de l'historique au rythme réglé (${settings.delayMs} ms par page)… <span id="wk-prog">0</span> vente(s) lues.</p>`;
+    const [{ auctions, serverTime, at }, medians] = await Promise.all([getMySales(false, n => { const el = body.querySelector('#wk-prog'); if (el) el.textContent = n; }), getMedians()]);
+    if (!document.body.contains(body)) return;
+    const now = Date.now();
+    const active = auctions.filter(a => a.status === 'active' && new Date(a.expires_at).getTime() > now);
+    const soon = active.filter(a => new Date(a.expires_at).getTime() - now < 3600e3).sort((a, b) => new Date(a.expires_at) - new Date(b.expires_at));
+    const noBid = active.filter(a => !a.bid_count).sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    const withBid = active.filter(a => a.bid_count);
+    const engaged = withBid.reduce((s, a) => s + (a.current_bid || 0), 0);
+    const hint = a => { const c = estimate(a, medians, cotes[a.page_id]).estimate; return a.starting_price > c * 1.5 ? `<span class="d" style="color:#ff8a8a">cote ≈ ${fmt(c)} · trop cher ?</span>` : `<span class="d">cote ≈ ${fmt(c)}</span>`; };
+    const row = a => `<div class="wk-row"><div><span class="wk-pill" data-r="${a.rarity}">${a.rarity}</span><span class="t">${a.title}</span></div>
+      <div class="n">${a.bid_count ? `<b>${fmt(a.current_bid)}</b> <span class="d">${a.bid_count} offre(s)</span>` : `<span class="wk-muted">départ ${fmt(a.starting_price)}</span><br>${hint(a)}`}</div>
+      <div class="n wk-muted">${leftStr(a, now)}</div><a href="/marche?vente=${a.id}">Voir ›</a></div>`;
+    body.innerHTML = `<div class="wk-stats"><div><b>${active.length}</b>ventes en cours</div><div><b>${withBid.length}</b>avec offre</div><div><b>${noBid.length}</b>sans offre</div><div><b>${fmt(engaged)}</b>crowns en offres reçues</div><div><b>${soon.length}</b>finissent dans l'heure</div></div>
+      <h4>Finissent dans l'heure</h4>${soon.map(row).join('') || '<p class="wk-muted">Aucune.</p>'}
+      <h4>Sans offre (plus anciennes d'abord)</h4>${noBid.slice(0, 60).map(row).join('') || '<p class="wk-muted">Aucune.</p>'}`;
+    refreshBar(body, at, 'ventes');
+  }
+
+  // Onglet Invendues : ventes échues sans acheteur (7 jours), une ligne par carte, bouton « Remettre en vente »
+  // → fiche + formulaire prêts (prix décoté, durée), focus sur « Mettre en vente » : tu appuies sur Entrée.
+  // Après la mise en vente, la carte sort de la liste et la suivante s'ouvre (« Passer » pour la garder).
+  const RELISTED_KEY = 'wkAssist.relisted.v1';   // page_id → date de remise en vente (sortie immédiate de la liste)
+  const relisted = loadJSON(localStorage, RELISTED_KEY, {});
+  function unsoldList(auctions, coll) {
+    const now = Date.now();
+    const byPage = new Map();
+    for (const a of auctions) {
+      if (a.status === 'active' || a.final_price || a.winner_is_me) continue;
+      if (new Date(a.expires_at).getTime() > now || now - new Date(a.expires_at).getTime() > 7 * 86400e3) continue;
+      if (relisted[a.page_id] && relisted[a.page_id] > new Date(a.expires_at).getTime()) continue;   // remise en vente depuis
+      const active = auctions.some(x => x.page_id === a.page_id && x.status === 'active');
+      if (active) continue;
+      const c = coll && coll.find(x => x.page_id === a.page_id);
+      if (c && ((c.copies || 0) - (c.on_market || 0) - (c.held_copies || 0) <= 0 || c.favorite || neverSell(c))) continue;
+      if (!c && coll) continue;   // plus dans la collection
+      const prev = byPage.get(a.page_id);
+      if (!prev || new Date(a.expires_at) > new Date(prev.expires_at)) byPage.set(a.page_id, a);
+    }
+    return [...byPage.values()].sort((x, y) => new Date(y.expires_at) - new Date(x.expires_at));
+  }
+  async function renderUnsold(body) {
+    if (!mineIsFresh(getMineCached())) body.innerHTML = `<p class="wk-muted">Lecture de tes ventes récentes au rythme réglé… <span id="wk-prog">0</span> lue(s).</p>`;
+    const [{ auctions, at }, medians] = await Promise.all([getMySales(false, n => { const el = body.querySelector('#wk-prog'); if (el) el.textContent = n; }), getMedians()]);
+    const coll = await getCollection(true).catch(() => mem.collection || null);   // collection fraîche : ne pas reproposer une carte déjà remise en vente
+    if (!document.body.contains(body)) return;
+    const list = unsoldList(auctions, coll);
+    const estById = new Map(list.map(a => { const c = (coll || []).find(x => x.page_id === a.page_id) || a; return [a.page_id, estimate({ ...c, page_id: a.page_id, rarity: a.rarity }, medians, cotes[a.page_id])]; }));
+    const row = a => { const e = estById.get(a.page_id);
+      return `<div class="wk-row" data-unsold="${a.page_id}"><div><span class="wk-pill" data-r="${a.rarity}">${a.rarity}</span><span class="t">${a.title}</span><div class="d">était à ${fmt(a.starting_price)} · ${e.fails} échec(s) · cote ≈ ${fmt(e.estimate)}${e.floored ? ' · plancher' : ''}</div></div>
+      <div class="n"><b>${fmt(e.start)}</b><div class="d">proposé</div></div><div class="n wk-muted">${new Date(a.expires_at).toLocaleDateString('fr-FR')}</div>
+      <button class="wk-mini" data-relist="${a.page_id}" data-price="${e.start}" title="Fiche + formulaire prêts ; tu appuies sur Entrée pour mettre en vente. La carte suivante s'ouvre ensuite.">Remettre en vente</button></div>`; };
+    body.innerHTML = `<p class="wk-muted">${list.length} carte(s) revenue(s) sans acheteur ces 7 jours. Prix proposé : cote décotée de ${Math.round(settings.unsoldDiscount * 100)} % par échec (max ${Math.round(settings.unsoldDiscountMax * 100)} %)${settings.lossAfter ? `, vente à perte autorisée après ${settings.lossAfter} échecs` : ', jamais sous ton prix d\'achat'}.</p>
+      ${list.length > 1 ? `<p><button class="wk-btn" id="wk-unsold-chain">Enchaîner toutes (${list.length})</button> <span class="wk-muted">une touche Entrée par carte ; « Passer » pour garder.</span></p>` : ''}
+      ${list.map(row).join('') || '<p class="wk-muted">Aucune.</p>'}`;
+    const startChain = (ids) => { saveJSON(sessionStorage, REVIEW_KEY, { queue: ids.map(id => ({ id, e: estById.get(id) || null })), index: 0, done: 0, kept: 0 }); if (panel) { panel.remove(); panel = null; } chainNext(); };
+    body.querySelectorAll('[data-relist]').forEach(b => b.onclick = () => startChain([Number(b.dataset.relist)]));
+    body.querySelector('#wk-unsold-chain')?.addEventListener('click', () => startChain(list.map(a => a.page_id)));
+    refreshBar(body, at, 'invendues');
+  }
+  const REVIEW_KEY = 'wkAssist.chain.v1';
+  function chainNext() {
+    const r = loadJSON(sessionStorage, REVIEW_KEY, null); if (!r) return;
+    const item = r.queue[r.index];
+    const id = item == null ? null : (typeof item === 'object' ? item.id : item);
+    if (id == null) { sessionStorage.removeItem(REVIEW_KEY); document.querySelector('.wk-review')?.remove(); if (r.queue.length > 1) alert(`Terminé : ${r.done} remise(s) en vente, ${r.kept} gardée(s).`); return; }
+    prepareSale(id, item && item.e ? item.e.start : null, item && item.e ? item.e : null);
+    renderChainBar();
+  }
+  function chainAdvance(kind) {
+    const r = loadJSON(sessionStorage, REVIEW_KEY, null); if (!r) return;
+    if (kind === 'done') r.done++; else r.kept++;
+    r.index++; saveJSON(sessionStorage, REVIEW_KEY, r);
+    document.querySelector('.wk-review')?.remove();
+    setTimeout(chainNext, kind === 'done' ? 800 : 0);
+  }
+  function renderChainBar() {
+    document.querySelector('.wk-review')?.remove();
+    const r = loadJSON(sessionStorage, REVIEW_KEY, null); if (!r || r.queue.length < 2) return;
+    const bar = document.createElement('div'); bar.className = 'wk-review';
+    bar.innerHTML = `<span class="wk-review__pos">${r.index + 1}/${r.queue.length}</span><span class="wk-review__title">${r.label || 'Invendues'} : Entrée pour mettre en vente, ou</span><button class="wk-btn" data-act="skip">Passer</button><button class="wk-btn line" data-act="stop">Arrêter</button>`;
+    bar.querySelector('[data-act=skip]').onclick = () => chainAdvance('kept');
+    bar.querySelector('[data-act=stop]').onclick = () => { sessionStorage.removeItem(REVIEW_KEY); bar.remove(); };
+    document.body.appendChild(bar);
+  }
+  // Mise en vente détectée (soumission du formulaire du jeu puis disparition) → sortie immédiate d'Invendues, et suite
+  document.addEventListener('submit', ev => {
+    const form = ev.target; if (!(form instanceof HTMLFormElement) || !form.matches('form.pff-sell')) return;
+    const pageId = Number(new URLSearchParams(location.search).get('carte')) || null;
+    (async () => { for (let i = 0; i < 40; i++) { await sleep(250); if (!document.body.contains(form)) { if (pageId) { relisted[pageId] = Date.now(); saveJSON(localStorage, RELISTED_KEY, relisted); const c = (mem.collection || []).find(x => x.page_id === pageId); if (c) c.on_market = (c.on_market || 0) + 1; mem.collectionAt = 0; } if (loadJSON(sessionStorage, REVIEW_KEY, null)) chainAdvance('done'); return; } } })();
+  }, true);
+
+
+  // Onglet Vendre en chaîne : tes cartes vendables, hors favorites, mots-clés « ne jamais vendre » et albums.
+  // Cotes chargées au rythme réglé (interruptible, gardées en cache) ; puis Entrée par carte, « Passer » pour garder.
+  let chainAbort = false;
+  async function renderChain(body) {
+    chainAbort = false;
+    body.innerHTML = `<p class="wk-muted">Lecture de ta collection à jour…</p>`;
+    if (settings.neverSellRadar) await refreshRadar();
+    const [medians, coll, mineData] = await Promise.all([getMedians(), getCollection(true), getMySales().catch(() => null)]);   // collection fraîche : l'état « en vente » doit être exact
+    if (!document.body.contains(body)) return;
+    const sel = RARITIES.filter(r => settings.chainRarities[r]);
+    const activeIds = new Set((mineData?.auctions || []).filter(a => a.status === 'active' && new Date(a.expires_at).getTime() > Date.now()).map(a => a.page_id));
+    const avail = c => (c.copies || 0) - (c.on_market || 0) - (c.held_copies || 0) > 0 && !(c.on_market > 0) && !activeIds.has(c.page_id);
+    let cands = coll.filter(c => avail(c) && !c.favorite && !neverSell(c) && sel.includes(c.best_rarity) && !relisted[c.page_id]);
+    const total = cands.length;
+    const head = () => `<div class="wk-chain-head"><div class="wk-muted">Raretés : ${RARITIES.map(r => `<span class="chk" style="display:inline-flex;margin-right:8px"><input type="checkbox" data-ch-r="${r}" ${settings.chainRarities[r] ? 'checked' : ''}> ${r}</span>`).join('')} · cote ≥ <input type="number" id="wk-ch-min" min="0" value="${settings.chainMinCote}" style="width:60px;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:6px;padding:3px"> crowns <button class="wk-mini" id="wk-ch-apply">Appliquer</button></div></div>`;
+    body.innerHTML = head() + `<p class="wk-muted" id="wk-ch-status">${total} carte(s) vendable(s) hors favorites et mots-clés. Vérification des albums…</p><p><button class="wk-btn line" id="wk-ch-stop">Interrompre</button></p>`;
+    const status = () => body.querySelector('#wk-ch-status');
+    body.querySelector('#wk-ch-stop').onclick = () => { chainAbort = true; };
+    const bindHead = () => { body.querySelector('#wk-ch-apply').onclick = () => { RARITIES.forEach(r => settings.chainRarities[r] = body.querySelector(`[data-ch-r="${r}"]`).checked); settings.chainMinCote = Math.max(0, Number(body.querySelector('#wk-ch-min').value) || 0); saveJSON(localStorage, STORE_KEY, settings); openPanel('chaine'); }; };
+    bindHead();
+    // 1) albums, par lots
+    await albumsForMany(cands.map(c => c.page_id), (done, n) => { const el = status(); if (el) el.textContent = `Vérification des albums : ${done}/${n} carte(s)…`; });
+    if (!document.body.contains(body)) return;
+    cands = cands.filter(c => !inAnyAlbum(c.page_id));
+    const inAlbums = total - cands.length;
+    // 2) cotes, une carte à la fois, au rythme réglé ; la liste se dessine au fur et à mesure
+    const rows = new Map();
+    const list = document.createElement('div'); list.id = 'wk-ch-list';
+    body.appendChild(list);
+    const draw = () => {
+      const arr = [...rows.values()].filter(r => r.e.estimate >= settings.chainMinCote).sort((a, b) => b.e.estimate - a.e.estimate);
+      const btn = body.querySelector('#wk-ch-all');
+      list.innerHTML = `<p><button class="wk-btn" id="wk-ch-all" ${arr.length ? '' : 'disabled'}>Enchaîner toutes (${arr.length})</button> <span class="wk-muted">Entrée pour mettre en vente, « Passer » pour garder.</span></p>` +
+        arr.slice(0, 300).map(({ c, e }) => `<div class="wk-row"><div><span class="wk-pill" data-r="${c.best_rarity}">${c.best_rarity}</span><span class="t">${c.title}</span><div class="d">${c.description || ''}</div></div><div class="n"><b>≈ ${fmt(e.estimate)}</b><div class="d">départ ${fmt(e.start)} · ${e.basis}${e.floored ? ' · plancher' : ''}</div></div><div class="n wk-muted">${fmt(c.pageviews || 0)} lect.</div><button class="wk-mini" data-ch="${c.page_id}">Préparer</button></div>`).join('') + (arr.length > 300 ? `<p class="wk-muted">… et ${arr.length - 300} de plus.</p>` : '');
+      const start = ids => { saveJSON(sessionStorage, REVIEW_KEY, { queue: ids.map(id => ({ id, e: rows.get(id)?.e || null })), index: 0, done: 0, kept: 0, label: 'Vendre en chaîne' }); chainAbort = true; if (panel) { panel.remove(); panel = null; } chainNext(); };
+      list.querySelector('#wk-ch-all')?.addEventListener('click', () => start(arr.map(r => r.c.page_id)));
+      list.querySelectorAll('[data-ch]').forEach(b => b.onclick = () => start([Number(b.dataset.ch)]));
+    };
+    let n = 0;
+    for (const c of cands) {
+      if (chainAbort || !document.body.contains(body)) break;
+      const fresh = cotes[c.page_id] && !cotes[c.page_id].partial && Date.now() - cotes[c.page_id].at < settings.cacheHours * 3600e3;
+      const cote = await fetchCote(c.page_id, c.best_rarity);
+      rows.set(c.page_id, { c, e: estimate(c, medians, cote) });
+      n++;
+      const el = status(); if (el) el.textContent = `${inAlbums} carte(s) dans un album écartée(s). Cotes : ${n}/${cands.length}${fresh ? '' : ' (chargement au rythme réglé)'}…`;
+      if (n % 5 === 0 || n === cands.length) draw();
+      if (!fresh) await sleep(settings.delayMs);
+    }
+    draw();
+    const el = status(); if (el) el.textContent = `${inAlbums} carte(s) dans un album écartée(s) · ${n}/${cands.length} cote(s) ${chainAbort ? 'chargées (interrompu — les cotes déjà chargées restent utilisables)' : 'à jour'}.`;
+    body.querySelector('#wk-ch-stop')?.remove();
+  }
+
+  // Tri intelligent : défausse préparée (lectures ET cote), à partir des cotes déjà en cache — aucune requête.
+  // Le script ne défausse jamais : il coche les cartes, tu utilises l'action groupée du jeu.
+  async function renderTri(body) {
+    const [medians, coll] = await Promise.all([getMedians(), getCollection(true)]);
+    const rates = { C: 1, PC: 2, R: 5, SR: 15, UR: 40, L: 100 };
+    const th = settings.triViewsByRarity || {};
+    const sel = RARITIES.filter(r => (th[r] || 0) > 0);
+    const minAge = (settings.triMinAgeDays || 0) * 86400e3;
+    const eligible = coll.filter(c => sel.includes(c.best_rarity) && !c.favorite && !neverSell(c) && (c.copies || 0) - (c.on_market || 0) - (c.held_copies || 0) > 0 && (!minAge || !c.last_acquired_at || Date.now() - new Date(c.last_acquired_at).getTime() >= minAge));
+    let lowViews = eligible.filter(c => (c.pageviews || 0) < th[c.best_rarity]);
+    if (settings.triSkipAlbum) lowViews = lowViews.filter(c => !((albumCache[c.page_id] || {}).names || []).length);
+    const known = lowViews.filter(c => cotes[c.page_id]);
+    const unknown = lowViews.length - known.length;
+    const rows = known.map(c => ({ c, e: estimate(c, medians, cotes[c.page_id]) }));
+    const toDiscard = rows.filter(r => r.e.estimate < settings.triCote);
+    const keepSell = rows.filter(r => r.e.estimate >= settings.triCote).sort((a, b) => b.e.estimate - a.e.estimate);
+    const crowns = toDiscard.reduce((s, r) => s + (rates[r.c.best_rarity] || 0), 0);
+    const onScreen = toDiscard.filter(r => document.querySelector(`li.pfc-tile[data-page="${r.c.page_id}"] input[type=checkbox]`)).length;
+    const row = r => `<div class="wk-row"><div><span class="wk-pill" data-r="${r.c.best_rarity}">${r.c.best_rarity}</span><span class="t">${r.c.title}</span><div class="d">${fmt(r.c.pageviews || 0)} lectures · défausse ${rates[r.c.best_rarity]}</div></div><div class="n"><b>≈ ${fmt(r.e.estimate)}</b><div class="d">${r.e.basis}</div></div><a href="/collection?carte=${r.c.page_id}">Ouvrir ›</a></div>`;
+    body.innerHTML = `<p class="wk-muted">Critères (Réglages) : lectures &lt; ${sel.map(r => `${r} ${th[r]}`).join(', ') || '—'} ; cote &lt; ${settings.triCote} crowns${settings.triMinAgeDays ? ` ; acquises depuis ≥ ${settings.triMinAgeDays} j` : ''}${settings.triSkipAlbum ? ' ; jamais celles qui manquent à un album (parmi celles déjà vérifiées)' : ''}. Favorites, « ne jamais vendre », cartes en vente ou en échange exclues. Seules les cartes dont la cote est déjà connue sont évaluées${unknown ? ` — ${unknown} carte(s) peu lues n'ont pas encore de cote : fais-les défiler dans la collection pour les évaluer` : ''}.</p>
+      <div class="wk-stats"><div><b>${toDiscard.length}</b>à défausser</div><div><b>${fmt(crowns)}</b>crowns récupérés</div><div><b>${keepSell.length}</b>peu lues mais à vendre plutôt</div></div>
+      <p><button class="wk-btn" id="wk-tri-check" ${onScreen ? '' : 'disabled'}>Cocher les ${onScreen} visibles à l'écran</button> <button class="wk-btn line" id="wk-tri-uncheck">Tout décocher</button></p>
+      <p class="wk-muted">Après cochage, utilise l'action groupée du jeu (en haut de la collection) : c'est toi qui cliques « Défausser ». Les cartes cochées restent surlignées en rouge. Vérifie la liste avant.</p>
+      ${keepSell.length ? `<h4>Peu lues mais cotées ≥ ${settings.triCote} : à vendre, pas à défausser</h4>${keepSell.slice(0, 40).map(row).join('')}` : ''}
+      <h4>À défausser (${toDiscard.length})</h4>${toDiscard.slice(0, 150).map(row).join('') || '<p class="wk-muted">Aucune.</p>'}${toDiscard.length > 150 ? `<p class="wk-muted">… et ${toDiscard.length - 150} de plus.</p>` : ''}`;
+    const setChecked = (li, on) => { const cb = li.querySelector('input[type=checkbox]'); if (!cb || cb.checked === on) return; cb.click(); li.classList.toggle('wk-tri-pick', on); };
+    body.querySelector('#wk-tri-check').onclick = () => { toDiscard.forEach(r => { const li = document.querySelector(`li.pfc-tile[data-page="${r.c.page_id}"]`); if (li) setChecked(li, true); }); };
+    body.querySelector('#wk-tri-uncheck').onclick = () => { document.querySelectorAll('li.pfc-tile').forEach(li => setChecked(li, false)); };
+  }
+
+  async function renderReglages(body) {
+    body.innerHTML = `<div class="wk-set">
+      <h4>Fonctions</h4>
+      <label class="chk"><input type="checkbox" id="wk-badges" ${settings.badges ? 'checked' : ''}> <b>Cotes</b> : badge de cote sur les cartes visibles (collection, marché)</label>
+      <label class="chk" style="margin-left:24px"><input type="checkbox" id="wk-packs" ${settings.modPacks ? 'checked' : ''}> … et sur les cartes tirées d'un paquet</label>
+      <label class="chk"><input type="checkbox" id="wk-relist" ${settings.modRelist ? 'checked' : ''}> <b>Invendues</b> : onglet pour remettre en vente les cartes revenues sans acheteur</label>
+      <h4>Bouton</h4>
+      <label class="chk"><input type="checkbox" id="wk-lock" ${settings.fabLock ? 'checked' : ''}> Verrouiller le bouton à sa place (on ne peut plus le déplacer)</label>
+      <p><button class="wk-mini" type="button" id="wk-fab-reset">Remettre le bouton en bas à droite</button> <span class="wk-muted">Il reste toujours visible, même si tu redimensionnes la fenêtre.</span></p>
+      <h4>Ne jamais vendre</h4>
+      <label>Mots-clés (titre + description, séparés par des virgules) : ces cartes n'apparaissent jamais dans Invendues<br><textarea id="wk-never" rows="2" style="width:100%;box-sizing:border-box;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:6px">${settings.neverSellKeywords || ''}</textarea></label>
+      <label class="chk"><input type="checkbox" id="wk-radar" ${settings.neverSellRadar ? 'checked' : ''}> Reprendre aussi les mots-clés de mon Radar du marché <button class="wk-mini" type="button" id="wk-radar-refresh">Relire le Radar</button></label>
+      <p class="wk-muted">Lu dans le Radar : ${radarWords.length ? radarWords.map(w => `<span class="wk-pill">${w}</span>`).join(' ') : '<i>rien pour l\'instant</i>'}${radarIds.size ? ` · ${radarIds.size} carte(s) précise(s)` : ''}.</p>
+      <p class="wk-muted">${(settings.neverSellIds || []).length} carte(s) marquée(s) avec le bouton « Ne jamais vendre » de leur fiche. <button class="wk-mini" type="button" id="wk-never-clear">Tout démarquer</button></p>
+      <h4>Invendues</h4>
+      <label>Baisse du prix à chaque vente sans acheteur : <input type="number" id="wk-disc" min="0" max="50" step="5" value="${Math.round(settings.unsoldDiscount * 100)}" style="width:60px"> %, au plus <input type="number" id="wk-discmax" min="0" max="90" step="5" value="${Math.round(settings.unsoldDiscountMax * 100)}" style="width:60px"> %</label>
+      <label>Autoriser la vente sous mon prix d'achat après <input type="number" id="wk-loss" min="0" max="20" value="${settings.lossAfter}" style="width:60px"> invendus (0 = jamais)</label>
+      <label>Durée de remise en vente <select id="wk-dur">${DURATIONS.map(d => `<option ${d === settings.duration ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+      <p><button class="wk-btn" id="wk-save">Enregistrer</button> <button class="wk-btn line" id="wk-clear">Vider le cache des cotes</button></p>
+      <p class="wk-muted">${Object.keys(cotes).length} cote(s) en cache. Le script ne vend et n'enchérit jamais à ta place.</p></div>`;
+    body.querySelector('#wk-save').onclick = () => {
+      const chk = id => body.querySelector('#' + id).checked;
+      settings.fabLock = chk('wk-lock'); settings.badges = chk('wk-badges'); settings.modPacks = chk('wk-packs') && settings.badges; settings.modRelist = chk('wk-relist');
+      settings.neverSellKeywords = body.querySelector('#wk-never').value; settings.neverSellRadar = chk('wk-radar');
+      settings.unsoldDiscount = (Number(body.querySelector('#wk-disc').value) || 0) / 100; settings.unsoldDiscountMax = (Number(body.querySelector('#wk-discmax').value) || 0) / 100;
+      settings.lossAfter = Math.max(0, Number(body.querySelector('#wk-loss').value) || 0);
+      settings.duration = body.querySelector('#wk-dur').value || '24 h';
+      Object.assign(settings, CLAN_OFF);
+      saveJSON(localStorage, STORE_KEY, settings);
+      applyTouchFlag(); applyHideFlags();
+      openPanel('reglages');
+    };
+    body.querySelector('#wk-fab-reset').onclick = () => { settings.fabPos = null; saveJSON(localStorage, STORE_KEY, settings); document.querySelector('.wk-fab')?.wkApply?.(); };
+    body.querySelector('#wk-clear').onclick = () => { for (const k of Object.keys(cotes)) delete cotes[k]; persistCotes(); openPanel('reglages'); };
+    body.querySelector('#wk-radar-refresh').onclick = async () => { await refreshRadar(true); openPanel('reglages'); };
+    body.querySelector('#wk-never-clear').onclick = () => { settings.neverSellIds = []; saveJSON(localStorage, STORE_KEY, settings); openPanel('reglages'); };
+  }
+
+  // Module 7 : cartes tirées d'un paquet (page /paquets) — cote, nouvelle / déjà possédée, albums
+  async function decoratePackCards() {
+    if (!settings.modPacks || !location.pathname.startsWith('/paquets')) return;
+    const cards = [...document.querySelectorAll('.ec-card[data-rarity]:not([data-wk])')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'));
+    if (!cards.length) return;
+    const medians = await getMedians().catch(() => null); if (!medians) return;
+    const coll = await getCollection().catch(() => null);
+    const byTitle = new Map((coll || []).map(c => [norm(c.title), c]));
+    for (const c of cards) {
+      c.setAttribute('data-wk', '1');
+      const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;
+      const rarity = c.dataset.rarity;
+      const known = byTitle.get(norm(title));
+      const host = c.querySelector('.ec-front') || c; host.style.position = host.style.position || 'relative';
+      const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
+      b.innerHTML = `<small>…</small>`; host.appendChild(b);
+      const card = known || { best_rarity: rarity, pageviews: null, title };
+      const e = estimate({ ...card, rarity }, medians, known ? cotes[known.page_id] : null);
+      const owned = known ? (known.copies || 0) > 1 : false;   // la carte tirée est déjà comptée : >1 = tu l'avais déjà
+      const flags = [known ? (owned ? 'déjà possédée' : 'nouvelle') : 'nouvelle'];
+      if (known && settings.modAlbum) { const names = await albumsMissing(known.page_id); if (names.length) flags.push(`album « ${names[0]} »`); }
+      b.dataset.tone = owned ? 'neutral' : 'good';
+      b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${flags.join(' · ')}</small>`;
+      b.title = e.detail + (known ? '' : ' (cote par rareté : carte pas encore dans ta collection au moment du calcul)');
+    }
+  }
+
+  function applyHideFlags() {
+    document.documentElement.toggleAttribute('data-wk-hide-coll', !!settings.hideMineCollection);
+    document.documentElement.toggleAttribute('data-wk-hide-market', !!settings.hideMineMarket);
+  }
+  function makeDraggable(btn) {
+    // Toujours ramené dans la fenêtre, même après un redimensionnement
+    const clamp = pos => {
+      const w = btn.offsetWidth || 46, h = btn.offsetHeight || 46;
+      return { right: Math.max(4, Math.min(innerWidth - w - 4, pos.right)), bottom: Math.max(4, Math.min(innerHeight - h - 4, pos.bottom)) };
+    };
+    const apply = pos => {
+      if (!pos) { btn.style.right = ''; btn.style.bottom = ''; return; }
+      const c = clamp(pos); btn.style.right = c.right + 'px'; btn.style.bottom = c.bottom + 'px';
+    };
+    btn.wkApply = () => apply(settings.fabPos);
+    requestAnimationFrame(() => apply(settings.fabPos));
+    let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => apply(settings.fabPos), 100); });
+    let start = null, moved = false;
+    btn.addEventListener('pointerdown', ev => { if (settings.fabLock) return; start = { x: ev.clientX, y: ev.clientY, r: parseFloat(getComputedStyle(btn).right), b: parseFloat(getComputedStyle(btn).bottom) }; moved = false; btn.setPointerCapture(ev.pointerId); });
+    btn.addEventListener('pointermove', ev => { if (!start) return; const dx = ev.clientX - start.x, dy = ev.clientY - start.y; if (!moved && Math.hypot(dx, dy) < 6) return; moved = true; btn.setAttribute('data-dragging', '1');
+      const r = Math.max(4, Math.min(innerWidth - btn.offsetWidth - 4, start.r - dx)), b = Math.max(4, Math.min(innerHeight - btn.offsetHeight - 4, start.b - dy)); btn.style.right = r + 'px'; btn.style.bottom = b + 'px'; });
+    const end = () => { if (!start) return; start = null; btn.removeAttribute('data-dragging'); if (moved) { settings.fabPos = { right: parseFloat(btn.style.right), bottom: parseFloat(btn.style.bottom) }; saveJSON(localStorage, STORE_KEY, settings); setTimeout(() => { moved = false; }, 0); } };
+    btn.addEventListener('pointerup', end); btn.addEventListener('pointercancel', end);
+    btn.addEventListener('click', ev => { if (moved) { ev.stopImmediatePropagation(); ev.preventDefault(); } }, true);
+    btn.title = settings.fabLock ? 'Les Précurseurs' : 'Les Précurseurs — glisser pour déplacer';
+  }
+  function applyTouchFlag() {
+    const touch = settings.mobileSell && (matchMedia('(hover: none)').matches || matchMedia('(max-width: 900px)').matches);
+    document.documentElement.toggleAttribute('data-wk-touch', touch);
+  }
+
+  // ───────────────────────── Amorçage ─────────────────────────
+  const fab = document.createElement('button');
+  fab.className = 'wk-fab'; fab.title = 'Les Précurseurs : Invendues et réglages';
+  // Logo du serveur Discord des Précurseurs ; « P » si l'image ne charge pas
+  const LOGO = 'https://cdn.discordapp.com/icons/1576989276506431612/8bb2f9f7fc900cfa6a484c719d2482fb.png?size=128';
+  const logo = new Image(); logo.alt = 'P'; logo.draggable = false;
+  logo.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none';
+  logo.onerror = () => { logo.remove(); fab.textContent = 'P'; };
+  logo.src = LOGO; fab.appendChild(logo); fab.style.padding = '0'; fab.style.overflow = 'hidden';
+  fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(settings.modRelist ? 'invendues' : 'reglages');
+  applyTouchFlag(); applyHideFlags(); makeDraggable(fab);
+  if (settings.neverSellRadar) refreshRadar();
+  if (loadJSON(sessionStorage, REVIEW_KEY, null) && new URLSearchParams(location.search).get('carte')) { renderChainBar(); openSellFormOrSkip(); }
+  const pend = loadJSON(sessionStorage, PENDING_KEY, null);
+  if (pend && Number(new URLSearchParams(location.search).get('carte')) === pend.pageId && Date.now() - pend.at < 60e3) openSellForm();
+  matchMedia('(max-width: 900px)').addEventListener?.('change', applyTouchFlag);
+  document.body.appendChild(fab);
+
+  // La collection complète (~1 Mo) n'est utile que sur la page Collection ; on la charge là, une fois
+  if (location.pathname.startsWith('/collection')) {
+    getCollection().then(coll => {
+      collectionByPage = new Map(coll.map(c => [c.page_id, c]));
+      titleToCard = new Map(coll.map(c => [norm(c.title), c]));
+    }).catch(() => {});
+  }
+
+  // Balayage léger : seulement quand le jeu ajoute des nœuds (pas nos badges, pas le registre en direct), au plus 1 fois / 600 ms
+  let scheduled = false;
+  const tick = () => {
+    scheduled = false;
+    decorateTiles();
+    decoratePackCards();
+    document.querySelectorAll('form.pff-sell').forEach(decorateSellForm);
+  };
+  const isOurs = n => n.nodeType === 1 && (n.className || '').toString().startsWith('wk-');
+  const relevant = n => n.nodeType === 1 && (n.matches?.('li.pfc-tile, li.pfm-lot, form.pff-sell, ul.pfc-grid, ul.pfm-grid, .ec-card') || n.querySelector?.('li.pfc-tile, li.pfm-lot, form.pff-sell, .ec-card'));
+  new MutationObserver(muts => {
+    if (scheduled) return;
+    for (const m of muts) {
+      if (m.target.closest?.('.wk-panel, .wk-note, .wk-review')) continue;
+      for (const n of m.addedNodes) { if (isOurs(n)) continue; if (relevant(n)) { scheduled = true; setTimeout(tick, 600); return; } }
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+  tick();
+})();
+
+// ═════════════════════ Relais des quêtes vers le bot Discord des Précurseurs ═════════════════════
+(() => {
+  'use strict';
+
+  // ─── À remplir UNE fois par le chef avant de distribuer le fichier ───
+  const BOT_URL = 'https://189-105-45-24.sslip.io';   // adresse du bot en ligne
+  const CLE_DU_CLAN = 'A_REMPLIR';            // donnée par la commande /config cle_script dans Discord
+  // ─────────────────────────────────────────────────────────────────────
+
+  const STORE = 'precurseurs.relais.v1';
+  const load = () => { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch { return {}; } };
+  const save = v => { try { localStorage.setItem(STORE, JSON.stringify(v)); } catch {} };
+  const today = () => new Date().toLocaleDateString('fr-CA', { timeZone: 'Europe/Paris' });
+
+  // Pseudo du jeu : cherché tout seul (infos du compte, puis menu de gauche) ; demandé seulement si rien ne marche
+  const NAME_KEYS = /^(username|user_name|pseudo|display_name|displayname|nickname|handle|login|name)$/i;
+  function findName(o, depth = 0) {
+    if (!o || typeof o !== 'object' || depth > 3) return null;
+    for (const [k, v] of Object.entries(o)) if (NAME_KEYS.test(k) && typeof v === 'string' && v.trim() && v.length <= 40) return v.trim();
+    for (const v of Object.values(o)) { const f = findName(v, depth + 1); if (f) return f; }
+    return null;
+  }
+  async function autoPseudo() {
+    for (const url of ['/api/me', '/api/me/summary']) {
+      try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok) { const f = findName(await r.json()); if (f) return f; } } catch {}
+    }
+    // Menu de gauche : le lien du profil (texte sans le badge « Pro »)
+    const a = document.querySelector('aside a[href*="profil"], nav a[href*="profil"], a[href^="/joueur"], a[href^="/u/"], a[href*="/profile"]');
+    const t = a && a.textContent.replace(/\bPro\b/g, '').trim();
+    return t && t.length <= 40 ? t : null;
+  }
+  async function getPseudo(ask) {
+    const st = load();
+    if (st.pseudo) return st.pseudo;
+    if (!ask) { const f = await autoPseudo(); if (f) return f; }
+    const typed = prompt('Précurseurs : quel est ton pseudo dans Wikingdom ? (une seule fois)');
+    if (typed && typed.trim()) { st.pseudo = typed.trim(); save(st); return st.pseudo; }
+    return null;
+  }
+
+  function post(url, data) {
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
+      .then(r => r.json()).catch(() => ({ ok: false, erreur: 'bot injoignable' }));
+  }
+
+  function toast(msg) {
+    const t = document.createElement('div');
+    t.textContent = msg;
+    t.style.cssText = 'position:fixed;left:50%;bottom:90px;transform:translateX(-50%);z-index:10001;background:#0f2140;color:#e8e3d6;border:1px solid #e8b84a66;border-radius:12px;padding:8px 14px;font:13px system-ui,sans-serif;box-shadow:0 6px 20px #000a';
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 4000);
+  }
+
+  // Cherche « N sur 3 faites » dans la page (onglet Clan)
+  function readQuests() {
+    const m = (document.body.innerText || '').match(/(\d)\s*sur\s*3\s*faites/i);
+    return m ? Number(m[1]) : null;
+  }
+
+  let busy = false;
+  async function check() {
+    if (busy || CLE_DU_CLAN === 'A_REMPLIR') return;
+    const n = readQuests();
+    if (n == null) return;
+    const st = load();
+    if (st.day === today() && st.sent >= n) return;   // déjà envoyé aujourd'hui
+    busy = true;
+    try {
+      let pseudo = await getPseudo(false);
+      if (!pseudo) return;
+      const url = BOT_URL.replace(/\/$/, '') + '/api/quetes';
+      let r = await post(url, { cle: CLE_DU_CLAN, pseudo, faites: n });
+      // Pseudo trouvé tout seul mais inconnu du bot : on le demande une fois
+      if (r && !r.ok && /pseudo/.test(r.erreur || '') && !load().pseudo) {
+        pseudo = await getPseudo(true);
+        if (pseudo) r = await post(url, { cle: CLE_DU_CLAN, pseudo, faites: n });
+      }
+      if (r && r.ok) { save({ ...load(), pseudo, day: today(), sent: n }); toast(`Précurseurs : ${n}/3 quêtes envoyées au bot`); }
+      else if (r && r.erreur) toast('Précurseurs : ' + r.erreur);
+    } finally { busy = false; }
+  }
+
+  // La page change sans se recharger : on regarde de temps en temps, sans rien envoyer si rien n'a changé
+  new MutationObserver(() => { clearTimeout(check._t); check._t = setTimeout(check, 1500); })
+    .observe(document.body, { childList: true, subtree: true });
+  check();
+})();
