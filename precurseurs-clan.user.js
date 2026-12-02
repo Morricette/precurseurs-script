@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.8
+// @version      0.9.9
 // @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1134,11 +1134,26 @@
     return m ? Number(m[1]) : null;
   }
 
+  // Nombre de quêtes faites aujourd'hui, donné par le jeu sur n'importe quelle page (lu au plus toutes les 2 min)
+  let apiQ = { at: 0, n: null };
+  async function apiQuests() {
+    if (Date.now() - apiQ.at < 2 * 60 * 1000) return apiQ.n;
+    apiQ.at = Date.now();
+    try {
+      const j = await fetch('/api/me/clan', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+      const q = j && Array.isArray(j.today) ? j.today.find(t => t && t.action === 'quete') : null;
+      apiQ.n = q && Number.isFinite(+q.count) ? Math.max(0, Math.min(3, +q.count)) : null;
+    } catch { apiQ.n = null; }
+    return apiQ.n;
+  }
+
   let busy = false;
   async function check() {
     if (busy || CLE_DU_CLAN === 'A_REMPLIR') return;
-    const n = readQuests();
-    if (n == null) return;
+    const a = await apiQuests();
+    const d = readQuests();
+    const n = a == null ? d : (d == null ? a : Math.max(a, d));
+    if (n == null || n === 0) return;
     const st = load();
     if (st.day === today() && st.sent >= n) return;   // déjà envoyé aujourd'hui
     busy = true;
@@ -1161,6 +1176,7 @@
   new MutationObserver(() => { clearTimeout(check._t); check._t = setTimeout(check, 1500); })
     .observe(document.body, { childList: true, subtree: true });
   check();
+  setInterval(check, 5 * 60 * 1000);   // même sans bouger dans le jeu
 
   // Championnat et Duels : infos du clan envoyées au bot (toutes les 30 min au plus, et à chaque changement)
   const CLAN_KEY = 'precurseurs.clan.v1';
