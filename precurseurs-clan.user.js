@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.11
-// @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
+// @version      0.9.12
+// @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
 // @run-at       document-idle
@@ -60,8 +60,8 @@
 
   const loadJSON = (store, key, fallback) => { try { return JSON.parse(store.getItem(key)) ?? fallback; } catch { return fallback; } };
   const saveJSON = (store, key, v) => { try { store.setItem(key, JSON.stringify(v)); } catch {} };
-  // Édition clan : seulement la cote, les Invendues (revente) et « ne jamais vendre ». Le reste est coupé d'office.
-  const CLAN_OFF = { sellButton: false, modChain: false, modTri: false, modAlbum: false, hideMineCollection: false, hideMineMarket: false, delayMs: 1500 };
+  // Édition clan : seulement la cote et « ne jamais vendre ». Le reste (dont les Invendues) est coupé d'office.
+  const CLAN_OFF = { sellButton: false, modChain: false, modTri: false, modAlbum: false, modRelist: false, unsoldDiscount: 0, lossAfter: 0, hideMineCollection: false, hideMineMarket: false, delayMs: 1500 };
   let settings = { ...DEFAULTS, ...loadJSON(localStorage, STORE_KEY, {}), ...CLAN_OFF };
 
   // ───────────────────────── Utilitaires ─────────────────────────
@@ -968,28 +968,20 @@
       <h4>Fonctions</h4>
       <label class="chk"><input type="checkbox" id="wk-badges" ${settings.badges ? 'checked' : ''}> <b>Cotes</b> : badge de cote sur les cartes visibles (collection, marché)</label>
       <label class="chk" style="margin-left:24px"><input type="checkbox" id="wk-packs" ${settings.modPacks ? 'checked' : ''}> … et sur les cartes tirées d'un paquet</label>
-      <label class="chk"><input type="checkbox" id="wk-relist" ${settings.modRelist ? 'checked' : ''}> <b>Invendues</b> : onglet pour remettre en vente les cartes revenues sans acheteur</label>
       <h4>Bouton</h4>
       <label class="chk"><input type="checkbox" id="wk-lock" ${settings.fabLock ? 'checked' : ''}> Verrouiller le bouton à sa place (on ne peut plus le déplacer)</label>
       <p><button class="wk-mini" type="button" id="wk-fab-reset">Remettre le bouton en bas à droite</button> <span class="wk-muted">Il reste toujours visible, même si tu redimensionnes la fenêtre.</span></p>
       <h4>Ne jamais vendre</h4>
-      <label>Mots-clés (titre + description, séparés par des virgules) : ces cartes n'apparaissent jamais dans Invendues<br><textarea id="wk-never" rows="2" style="width:100%;box-sizing:border-box;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:6px">${settings.neverSellKeywords || ''}</textarea></label>
+      <label>Mots-clés (titre + description, séparés par des virgules) : ces cartes sont marquées « ne jamais vendre »<br><textarea id="wk-never" rows="2" style="width:100%;box-sizing:border-box;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:6px">${settings.neverSellKeywords || ''}</textarea></label>
       <label class="chk"><input type="checkbox" id="wk-radar" ${settings.neverSellRadar ? 'checked' : ''}> Reprendre aussi les mots-clés de mon Radar du marché <button class="wk-mini" type="button" id="wk-radar-refresh">Relire le Radar</button></label>
       <p class="wk-muted">Lu dans le Radar : ${radarWords.length ? radarWords.map(w => `<span class="wk-pill">${w}</span>`).join(' ') : '<i>rien pour l\'instant</i>'}${radarIds.size ? ` · ${radarIds.size} carte(s) précise(s)` : ''}.</p>
       <p class="wk-muted">${(settings.neverSellIds || []).length} carte(s) marquée(s) avec le bouton « Ne jamais vendre » de leur fiche. <button class="wk-mini" type="button" id="wk-never-clear">Tout démarquer</button></p>
-      <h4>Invendues</h4>
-      <label>Baisse du prix à chaque vente sans acheteur : <input type="number" id="wk-disc" min="0" max="50" step="5" value="${Math.round(settings.unsoldDiscount * 100)}" style="width:60px"> %, au plus <input type="number" id="wk-discmax" min="0" max="90" step="5" value="${Math.round(settings.unsoldDiscountMax * 100)}" style="width:60px"> %</label>
-      <label>Autoriser la vente sous mon prix d'achat après <input type="number" id="wk-loss" min="0" max="20" value="${settings.lossAfter}" style="width:60px"> invendus (0 = jamais)</label>
-      <label>Durée de remise en vente <select id="wk-dur">${DURATIONS.map(d => `<option ${d === settings.duration ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
       <p><button class="wk-btn" id="wk-save">Enregistrer</button> <button class="wk-btn line" id="wk-clear">Vider le cache des cotes</button></p>
       <p class="wk-muted">${Object.keys(cotes).length} cote(s) en cache. Le script ne vend et n'enchérit jamais à ta place.</p></div>`;
     body.querySelector('#wk-save').onclick = () => {
       const chk = id => body.querySelector('#' + id).checked;
-      settings.fabLock = chk('wk-lock'); settings.badges = chk('wk-badges'); settings.modPacks = chk('wk-packs') && settings.badges; settings.modRelist = chk('wk-relist');
+      settings.fabLock = chk('wk-lock'); settings.badges = chk('wk-badges'); settings.modPacks = chk('wk-packs') && settings.badges;
       settings.neverSellKeywords = body.querySelector('#wk-never').value; settings.neverSellRadar = chk('wk-radar');
-      settings.unsoldDiscount = (Number(body.querySelector('#wk-disc').value) || 0) / 100; settings.unsoldDiscountMax = (Number(body.querySelector('#wk-discmax').value) || 0) / 100;
-      settings.lossAfter = Math.max(0, Number(body.querySelector('#wk-loss').value) || 0);
-      settings.duration = body.querySelector('#wk-dur').value || '24 h';
       Object.assign(settings, CLAN_OFF);
       saveJSON(localStorage, STORE_KEY, settings);
       applyTouchFlag(); applyHideFlags();
@@ -1061,9 +1053,9 @@
 
   // ───────────────────────── Amorçage ─────────────────────────
   const fab = document.createElement('button');
-  fab.className = 'wk-fab'; fab.title = 'Les Précurseurs : Invendues et réglages';
+  fab.className = 'wk-fab'; fab.title = 'Les Précurseurs : réglages';
   // Logo du serveur Discord des Précurseurs ; « P » si l'image ne charge pas
-  const LOGO = 'https://cdn.discordapp.com/icons/1576989276506431612/8bb2f9f7fc900cfa6a484c719d2482fb.png?size=128';
+  const LOGO = 'https://raw.githubusercontent.com/Morricette/precurseurs-script/main/logo.png';
   const logo = new Image(); logo.alt = 'P'; logo.draggable = false;
   logo.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none';
   logo.onerror = () => { logo.remove(); fab.textContent = 'P'; };
