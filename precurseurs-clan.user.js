@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.13
+// @version      0.9.14
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1213,8 +1213,9 @@
       if (!slug) return;
       const j = await fetch('/api/clans/' + encodeURIComponent(slug), { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
       if (!j) return;
-      const clan = { week: j.week, badges: j.badges, palmares: j.palmares, week_end: j.week_end };
-      const sig = JSON.stringify([j.week && j.week.rank, j.week && j.week.index, j.week_end]);
+      const members = (j.members || []).map(m => ({ username: m.username, points: m.points, role: m.role }));
+      const clan = { week: j.week, badges: j.badges, palmares: j.palmares, week_end: j.week_end, members };
+      const sig = JSON.stringify([j.week && j.week.rank, j.week && j.week.index, j.week_end, members.map(m => m.points)]);
       const due = sig !== last.sig || Date.now() - (last.sent || 0) > 30 * 60 * 1000;
       last.at = Date.now();
       if (due) {
