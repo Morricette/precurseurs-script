@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.9
+// @version      0.9.10
 // @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -511,24 +511,51 @@
   // ───────────────────────── Marché : bons plans ─────────────────────────
   const marketQueue = []; let marketPumping = false;
 
-  // Le jeu charge déjà cette liste ; on la relit (1 requête, cache 60 s) pour retrouver l'id et le prix courant d'une tuile
+  // Lots du marché retrouvés par titre + rareté. On fusionne toutes les pages lues (la liste du jeu se charge
+  // par morceaux en défilant) ; si une tuile reste introuvable, on feuillette la liste affichée (8 pages max).
+  const lotPay = a => a.current_bid != null ? (a.min_next_bid || a.current_bid) : a.starting_price;
+  function addLots(list) {
+    for (const a of list || []) {
+      const k = norm(a.title) + '|' + a.rarity;
+      const prev = marketFeed.byKey.get(k);
+      // plusieurs exemplaires de la même carte : on garde le moins cher à payer maintenant
+      if (!prev || prev.__at < Date.now() - 60e3 || lotPay(a) < lotPay(prev)) marketFeed.byKey.set(k, Object.assign(a, { __at: Date.now() }));
+    }
+  }
+  const nextCursor = d => d && (d.next || d.next_cursor || d.cursor || (d.page && d.page.next)) || null;
+  function withCursor(url, cur) {
+    const u = new URL(url, location.origin);
+    u.searchParams.delete('after'); u.searchParams.delete('cursor');
+    if (cur) u.searchParams.set('after', cur);
+    return u.pathname + u.search;
+  }
   async function getMarketFeed() {
     if (Date.now() - marketFeed.at < 60e3) return marketFeed.byKey;
-    const byKey = new Map();
-    // Même liste que celle que la page vient de charger (tri, rareté, recherche compris) : on note l'URL au passage
-    const url = lastMarketUrl || '/api/market/auctions?scope=all&sort=newest';
-    try {
-      const d = await getJSON(url);
-      for (const a of d.auctions || []) {
-        const k = norm(a.title) + '|' + a.rarity;
-        const prev = byKey.get(k);
-        // plusieurs exemplaires de la même carte : on garde le moins cher à payer maintenant
-        const pay = a => a.current_bid != null ? (a.min_next_bid || a.current_bid) : a.starting_price;
-        if (!prev || pay(a) < pay(prev)) byKey.set(k, a);
+    marketFeed.at = Date.now();
+    try { addLots((await getJSON(withCursor(lastMarketUrl || '/api/market/auctions?scope=all&sort=newest', null))).auctions); } catch {}
+    return marketFeed.byKey;
+  }
+  const searched = new Set();
+  async function findLot(title, rarity) {
+    const k = norm(title) + '|' + rarity;
+    let a = (await getMarketFeed()).get(k);
+    if (a) return a;
+    const bases = [...new Set([lastMarketUrl, '/api/market/auctions?scope=all&sort=newest', '/api/market/auctions?scope=all&sort=ending'].filter(Boolean))];
+    for (const base of bases) {
+      const key = base + '|' + Math.floor(Date.now() / 120e3);   // une même liste n'est feuilletée qu'une fois toutes les 2 min
+      if (searched.has(key)) continue;
+      searched.add(key);
+      let cur = null;
+      for (let i = 0; i < 8; i++) {
+        let d; try { d = await getJSON(withCursor(base, cur)); } catch { break; }
+        addLots(d.auctions);
+        if ((a = marketFeed.byKey.get(k))) return a;
+        cur = nextCursor(d);
+        if (!cur || !(d.auctions || []).length) break;
+        await sleep(settings.delayMs);
       }
-    } catch {}
-    marketFeed = { at: Date.now(), byKey };
-    return byKey;
+    }
+    return marketFeed.byKey.get(k) || null;
   }
 
   const ioMarket = new IntersectionObserver(entries => {
@@ -543,10 +570,9 @@
       while (marketQueue.length) {
         const li = marketQueue.shift();
         if (!document.body.contains(li)) continue;
-        const feed = await getMarketFeed();
         const rarity = li.querySelector('[data-rarity]')?.dataset.rarity;
         const title = li.querySelector('.ec-name')?.textContent?.trim();
-        const a = feed.get(norm(title) + '|' + rarity);
+        const a = title && rarity ? await findLot(title, rarity) : null;
         const b = li.querySelector('.wk-badge'); if (!b) continue;
         if (!a) { b.dataset.tone = 'neutral'; b.innerHTML = `<small>cote indisponible</small>`; continue; }
         if (a.is_mine) li.setAttribute('data-wk-mine', '1');
