@@ -1,4 +1,4 @@
-# Script du clan Les Précurseurs (Wikingdom)
+# Merlin — script du clan Les Précurseurs (Wikingdom)
 
 Ajoute au jeu Wikingdom :
 - l'envoi automatique de tes quêtes du jour au bot Discord du clan (Merlin) ;

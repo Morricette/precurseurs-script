@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Précurseurs – Édition clan
+// @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.12
-// @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
+// @version      0.9.13
+// @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
 // @run-at       document-idle
