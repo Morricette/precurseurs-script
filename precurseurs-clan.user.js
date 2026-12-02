@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.6
+// @version      0.9.7
 // @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1081,7 +1081,7 @@
 
   // ─── À remplir UNE fois par le chef avant de distribuer le fichier ───
   const BOT_URL = 'https://189-105-45-24.sslip.io';   // adresse du bot en ligne
-  const CLE_DU_CLAN = 'A_REMPLIR';            // donnée par la commande /config cle_script dans Discord
+  const CLE_DU_CLAN = 'tj37bV1cSiPLe8IcnQ5NDA';            // donnée par la commande /config cle_script dans Discord
   // ─────────────────────────────────────────────────────────────────────
 
   const STORE = 'precurseurs.relais.v1';
