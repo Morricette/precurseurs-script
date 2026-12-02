@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Précurseurs – Édition clan
 // @namespace    precurseurs.wikingdom
-// @version      0.9.10
+// @version      0.9.11
 // @description  Édition du clan Les Précurseurs : relais des quêtes vers le bot Discord, cote des cartes visibles, onglet Invendues avec remise en vente, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -532,10 +532,11 @@
   async function getMarketFeed() {
     if (Date.now() - marketFeed.at < 60e3) return marketFeed.byKey;
     marketFeed.at = Date.now();
-    try { addLots((await getJSON(withCursor(lastMarketUrl || '/api/market/auctions?scope=all&sort=newest', null))).auctions); } catch {}
+    try { addLots((await getJSON(withCursor(lastMarketUrl || '/api/market/auctions?scope=all&sort=newest', null))).auctions); mktDiag.err = ''; } catch (e) { mktDiag.err = String(e && e.message || e).split(' ')[0]; }
     return marketFeed.byKey;
   }
   const searched = new Set();
+  const mktDiag = { err: '' };   // pourquoi une cote manque (affiché en petit sur le badge)
   async function findLot(title, rarity) {
     const k = norm(title) + '|' + rarity;
     let a = (await getMarketFeed()).get(k);
@@ -547,7 +548,7 @@
       searched.add(key);
       let cur = null;
       for (let i = 0; i < 8; i++) {
-        let d; try { d = await getJSON(withCursor(base, cur)); } catch { break; }
+        let d; try { d = await getJSON(withCursor(base, cur)); } catch (e) { mktDiag.err = String(e && e.message || e).split(' ')[0]; break; }
         addLots(d.auctions);
         if ((a = marketFeed.byKey.get(k))) return a;
         cur = nextCursor(d);
@@ -574,7 +575,10 @@
         const title = li.querySelector('.ec-name')?.textContent?.trim();
         const a = title && rarity ? await findLot(title, rarity) : null;
         const b = li.querySelector('.wk-badge'); if (!b) continue;
-        if (!a) { b.dataset.tone = 'neutral'; b.innerHTML = `<small>cote indisponible</small>`; continue; }
+        if (!a) {
+          const why = !title ? 'nom ?' : !rarity ? 'rareté ?' : mktDiag.err ? 'err ' + mktDiag.err : `${marketFeed.byKey.size} lots${lastMarketUrl ? '' : ' · liste ?'}`;
+          b.dataset.tone = 'neutral'; b.innerHTML = `<small>cote indisponible · ${why}</small>`; continue;
+        }
         if (a.is_mine) li.setAttribute('data-wk-mine', '1');
         const fresh = cotes[a.page_id] && Date.now() - cotes[a.page_id].at < settings.cacheHours * 3600e3;
         const cote = await fetchMarketCote(a.page_id, rarity);
