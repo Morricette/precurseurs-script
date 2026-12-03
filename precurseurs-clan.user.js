@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.19
+// @version      0.9.20
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1015,7 +1015,6 @@
     const coll = recent.length ? null : await getCollection().catch(() => null);
     const byTitle = new Map([...(coll || []), ...recent].map(c => [norm(c.title) + '|' + c.best_rarity, c]));
     const byTitleAny = new Map([...(coll || []), ...recent].map(c => [norm(c.title), c]));
-    const todo = [];
     for (const { c, title, rarity } of cards) {
       const key = title + '|' + rarity;
       c.dataset.wkKey = key; c.setAttribute('data-wk', '1');
@@ -1033,13 +1032,23 @@
         b.title = e.detail;
       };
       paint();
-      if (known && known.page_id) todo.push({ id: known.page_id, rarity, paint });
+      if (known && known.page_id) packQueue.push({ id: known.page_id, rarity, paint, live: () => c.dataset.wkKey === key });
     }
-    // Puis la vraie cote de chaque carte (ventes passées), au rythme réglé
-    for (const t of todo) {
-      try { await fetchCote(t.id, t.rarity); t.paint(); } catch {}
-      await sleep(settings.delayMs);
-    }
+    runPackQueue();   // la vraie cote (ventes passées) arrive ensuite, sans bloquer l'affichage du paquet suivant
+  }
+  const packQueue = [];
+  let packQueueRunning = false;
+  async function runPackQueue() {
+    if (packQueueRunning) return;
+    packQueueRunning = true;
+    try {
+      while (packQueue.length) {
+        const t = packQueue.shift();
+        if (!t.live()) continue;   // carte déjà remplacée par le paquet suivant
+        try { await fetchCote(t.id, t.rarity); t.paint(); } catch {}
+        await sleep(settings.delayMs);
+      }
+    } finally { packQueueRunning = false; }
   }
 
 
