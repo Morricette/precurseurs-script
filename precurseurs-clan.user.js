@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.17
+// @version      0.9.18
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1001,26 +1001,32 @@
     try { await decoratePackCardsNow(); } finally { packBusy = false; }
   }
   async function decoratePackCardsNow() {
-    const cards = [...document.querySelectorAll('.ec-card[data-rarity]:not([data-wk])')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'));
+    // Le jeu réutilise les mêmes cartes d'un paquet à l'autre (et les prépare cachées) : on ne regarde que les cartes
+    // visibles, et on repeint dès que le nom ou la rareté affichés changent.
+    const visible = el => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && getComputedStyle(el).visibility !== 'hidden'; };
+    const cards = [...document.querySelectorAll('.ec-card[data-rarity]')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'))
+      .map(c => ({ c, title: c.querySelector('.ec-name')?.textContent?.trim(), rarity: c.dataset.rarity }))
+      .filter(x => x.title && visible(x.c) && x.c.dataset.wkKey !== x.title + '|' + x.rarity);
     if (!cards.length) return;
     const medians = await getMedians().catch(() => null); if (!medians) return;
     // Les cartes qu'on vient de tirer sont en tête de la collection « récentes » : une seule page suffit
     let recent = [];
     try { recent = (await getJSON('/api/collection/stacks?sort=recent')).stacks || []; } catch {}
     const coll = recent.length ? null : await getCollection().catch(() => null);
-    const byTitle = new Map([...(coll || []), ...recent].map(c => [norm(c.title), c]));
+    const byTitle = new Map([...(coll || []), ...recent].map(c => [norm(c.title) + '|' + c.best_rarity, c]));
+    const byTitleAny = new Map([...(coll || []), ...recent].map(c => [norm(c.title), c]));
     const todo = [];
-    for (const c of cards) {
-      const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;   // carte encore face cachée : on repassera
-      if (c.hasAttribute('data-wk')) continue;
-      c.setAttribute('data-wk', '1');
-      const rarity = c.dataset.rarity;
-      const known = byTitle.get(norm(title));
+    for (const { c, title, rarity } of cards) {
+      const key = title + '|' + rarity;
+      c.dataset.wkKey = key; c.setAttribute('data-wk', '1');
+      const known = byTitle.get(norm(title) + '|' + rarity) || byTitleAny.get(norm(title));
       const host = c.querySelector('.ec-front') || c; if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-      const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
-      b.innerHTML = `<small>…</small>`; host.appendChild(b);
+      let b = host.querySelector(':scope > .wk-badge');
+      if (!b) { b = document.createElement('span'); b.className = 'wk-badge'; host.appendChild(b); }
+      b.dataset.tone = 'loading'; b.innerHTML = `<small>…</small>`;
       const card = known || { best_rarity: rarity, pageviews: null, title };
       const paint = () => {   // « Nouvelle » est déjà affiché par le jeu : le badge ne montre que la cote
+        if (c.dataset.wkKey !== key) return;   // la carte a changé entre-temps
         const e = estimate({ ...card, rarity }, medians, known ? cotes[known.page_id] : null);
         b.dataset.tone = 'good';
         b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${e.basis}</small>`;
@@ -1035,6 +1041,7 @@
       await sleep(settings.delayMs);
     }
   }
+
 
   function applyHideFlags() {
     document.documentElement.toggleAttribute('data-wk-hide-coll', !!settings.hideMineCollection);
