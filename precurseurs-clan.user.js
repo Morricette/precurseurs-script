@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.18
+// @version      0.9.19
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1006,7 +1006,7 @@
     const visible = el => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && getComputedStyle(el).visibility !== 'hidden'; };
     const cards = [...document.querySelectorAll('.ec-card[data-rarity]')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'))
       .map(c => ({ c, title: c.querySelector('.ec-name')?.textContent?.trim(), rarity: c.dataset.rarity }))
-      .filter(x => x.title && visible(x.c) && x.c.dataset.wkKey !== x.title + '|' + x.rarity);
+      .filter(x => x.title && x.title !== 'Wikingdom' && visible(x.c) && x.c.dataset.wkKey !== x.title + '|' + x.rarity);   // « Wikingdom » = dos de carte
     if (!cards.length) return;
     const medians = await getMedians().catch(() => null); if (!medians) return;
     // Les cartes qu'on vient de tirer sont en tête de la collection « récentes » : une seule page suffit
