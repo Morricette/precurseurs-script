@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.16
+// @version      0.9.17
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -994,8 +994,13 @@
   }
 
   // Module 7 : cartes tirées d'un paquet (page /paquets) — cote, nouvelle / déjà possédée, albums
+  let packBusy = false;
   async function decoratePackCards() {
-    if (!settings.modPacks || !location.pathname.startsWith('/paquets')) return;
+    if (packBusy || !settings.modPacks || !location.pathname.startsWith('/paquets')) return;
+    packBusy = true;
+    try { await decoratePackCardsNow(); } finally { packBusy = false; }
+  }
+  async function decoratePackCardsNow() {
     const cards = [...document.querySelectorAll('.ec-card[data-rarity]:not([data-wk])')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'));
     if (!cards.length) return;
     const medians = await getMedians().catch(() => null); if (!medians) return;
@@ -1006,8 +1011,9 @@
     const byTitle = new Map([...(coll || []), ...recent].map(c => [norm(c.title), c]));
     const todo = [];
     for (const c of cards) {
+      const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;   // carte encore face cachée : on repassera
+      if (c.hasAttribute('data-wk')) continue;
       c.setAttribute('data-wk', '1');
-      const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;
       const rarity = c.dataset.rarity;
       const known = byTitle.get(norm(title));
       const host = c.querySelector('.ec-front') || c; if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
@@ -1105,6 +1111,8 @@
     }
   }).observe(document.body, { childList: true, subtree: true });
   tick();
+  // À l'ouverture d'un paquet, les cartes se retournent sans forcément ajouter d'éléments : on repasse régulièrement
+  setInterval(() => { if (location.pathname.startsWith('/paquets')) decoratePackCards(); }, 1500);
 })();
 
 // ═════════════════════ Relais des quêtes vers le bot Discord des Précurseurs ═════════════════════
