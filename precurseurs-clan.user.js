@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.14
+// @version      0.9.15
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -999,8 +999,12 @@
     const cards = [...document.querySelectorAll('.ec-card[data-rarity]:not([data-wk])')].filter(c => !c.closest('li.pfc-tile, li.pfm-lot'));
     if (!cards.length) return;
     const medians = await getMedians().catch(() => null); if (!medians) return;
-    const coll = await getCollection().catch(() => null);
-    const byTitle = new Map((coll || []).map(c => [norm(c.title), c]));
+    // Les cartes qu'on vient de tirer sont en tête de la collection « récentes » : une seule page suffit
+    let recent = [];
+    try { recent = (await getJSON('/api/collection/stacks?sort=recent')).stacks || []; } catch {}
+    const coll = recent.length ? null : await getCollection().catch(() => null);
+    const byTitle = new Map([...(coll || []), ...recent].map(c => [norm(c.title), c]));
+    const todo = [];
     for (const c of cards) {
       c.setAttribute('data-wk', '1');
       const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;
@@ -1010,13 +1014,22 @@
       const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
       b.innerHTML = `<small>…</small>`; host.appendChild(b);
       const card = known || { best_rarity: rarity, pageviews: null, title };
-      const e = estimate({ ...card, rarity }, medians, known ? cotes[known.page_id] : null);
       const owned = known ? (known.copies || 0) > 1 : false;   // la carte tirée est déjà comptée : >1 = tu l'avais déjà
-      const flags = [known ? (owned ? 'déjà possédée' : 'nouvelle') : 'nouvelle'];
+      const flags = [owned ? 'déjà possédée' : 'nouvelle'];
       if (known && settings.modAlbum) { const names = await albumsMissing(known.page_id); if (names.length) flags.push(`album « ${names[0]} »`); }
-      b.dataset.tone = owned ? 'neutral' : 'good';
-      b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${flags.join(' · ')}</small>`;
-      b.title = e.detail + (known ? '' : ' (cote par rareté : carte pas encore dans ta collection au moment du calcul)');
+      const paint = () => {
+        const e = estimate({ ...card, rarity }, medians, known ? cotes[known.page_id] : null);
+        b.dataset.tone = owned ? 'neutral' : 'good';
+        b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${e.basis} · ${flags.join(' · ')}</small>`;
+        b.title = e.detail;
+      };
+      paint();
+      if (known && known.page_id) todo.push({ id: known.page_id, rarity, paint });
+    }
+    // Puis la vraie cote de chaque carte (ventes passées), au rythme réglé
+    for (const t of todo) {
+      try { await fetchCote(t.id, t.rarity); t.paint(); } catch {}
+      await sleep(settings.delayMs);
     }
   }
 
