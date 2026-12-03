@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.20
+// @version      0.9.21
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -16,7 +16,7 @@
   'use strict';
 
   // ───────────────────────── Réglages ─────────────────────────
-  const STORE_KEY = 'wkAssist.settings.v2';
+  const STORE_KEY = 'precurseurs.settings.v1';   // clé à part : ne touche plus aux réglages d'un autre script
   const CACHE_KEY = 'wkAssist.cotes.v2';
   const PENDING_KEY = 'wkAssist.pending.v1';
   const DEFAULTS = {
@@ -62,7 +62,12 @@
   const saveJSON = (store, key, v) => { try { store.setItem(key, JSON.stringify(v)); } catch {} };
   // Édition clan : seulement la cote et « ne jamais vendre ». Le reste (dont les Invendues) est coupé d'office.
   const CLAN_OFF = { sellButton: false, modChain: false, modTri: false, modAlbum: false, modRelist: false, unsoldDiscount: 0, lossAfter: 0, hideMineCollection: false, hideMineMarket: false, delayMs: 1500 };
-  let settings = { ...DEFAULTS, ...loadJSON(localStorage, STORE_KEY, {}), ...CLAN_OFF };
+  let saved = loadJSON(localStorage, STORE_KEY, null);
+  if (!saved) {   // premier lancement : on reprend de l'ancienne clé commune seulement ce qui concerne le clan
+    const old = loadJSON(localStorage, 'wkAssist.settings.v2', {}) || {};
+    saved = {}; for (const k of ['badges', 'modPacks', 'neverSellKeywords', 'neverSellIds', 'neverSellRadar', 'fabPos', 'fabLock']) if (old[k] !== undefined) saved[k] = old[k];
+  }
+  let settings = { ...DEFAULTS, ...saved, ...CLAN_OFF };
 
   // ───────────────────────── Utilitaires ─────────────────────────
   const fmt = n => Number(n).toLocaleString('fr-FR');
