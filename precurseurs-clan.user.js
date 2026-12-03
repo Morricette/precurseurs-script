@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.15
+// @version      0.9.16
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -471,7 +471,7 @@
       const id = Number(li.dataset.page);
       const card = collectionByPage.get(id) || tileCard(li);
       const host = li.querySelector('.pfc-tile__hit') || li;
-      host.style.position = host.style.position || 'relative';
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
       if (settings.badges) {
         const b = document.createElement('span');
         b.className = 'wk-badge'; b.dataset.tone = 'loading';
@@ -500,7 +500,7 @@
       if (li.querySelector('.pfm-lot__state[data-kind=mine]')) li.setAttribute('data-wk-mine', '1');
       if (!settings.badges) continue;
       const host = li.querySelector('.pfm-lot__card') || li;
-      host.style.position = host.style.position || 'relative';
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
       const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
       b.innerHTML = `<small>…</small>`;
       host.appendChild(b);
@@ -1010,17 +1010,14 @@
       const title = c.querySelector('.ec-name')?.textContent?.trim(); if (!title) continue;
       const rarity = c.dataset.rarity;
       const known = byTitle.get(norm(title));
-      const host = c.querySelector('.ec-front') || c; host.style.position = host.style.position || 'relative';
+      const host = c.querySelector('.ec-front') || c; if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
       const b = document.createElement('span'); b.className = 'wk-badge'; b.dataset.tone = 'loading';
       b.innerHTML = `<small>…</small>`; host.appendChild(b);
       const card = known || { best_rarity: rarity, pageviews: null, title };
-      const owned = known ? (known.copies || 0) > 1 : false;   // la carte tirée est déjà comptée : >1 = tu l'avais déjà
-      const flags = [owned ? 'déjà possédée' : 'nouvelle'];
-      if (known && settings.modAlbum) { const names = await albumsMissing(known.page_id); if (names.length) flags.push(`album « ${names[0]} »`); }
-      const paint = () => {
+      const paint = () => {   // « Nouvelle » est déjà affiché par le jeu : le badge ne montre que la cote
         const e = estimate({ ...card, rarity }, medians, known ? cotes[known.page_id] : null);
-        b.dataset.tone = owned ? 'neutral' : 'good';
-        b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${e.basis} · ${flags.join(' · ')}</small>`;
+        b.dataset.tone = 'good';
+        b.innerHTML = `≈ ${fmt(e.estimate)} <small>cr · ${e.basis}</small>`;
         b.title = e.detail;
       };
       paint();
