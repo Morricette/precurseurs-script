@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.22
+// @version      0.9.23
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -771,6 +771,7 @@
   function openPanel(tab) {
     activeTab = tab || activeTab;
     const tabs = settings.modRelist ? [['invendues', 'Invendues'], ['reglages', 'Réglages']] : [['reglages', 'Réglages']];
+    if (window.__merlinClan && window.__merlinClan.ok()) tabs.unshift(['clan', 'Clan']);
     if (!panel) {
       panel = document.createElement('div'); panel.className = 'wk-panel';
       panel.innerHTML = `<header></header><div class="wk-body"></div>`;
@@ -785,7 +786,7 @@
     header.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === activeTab));
     const body = panel.querySelector('.wk-body');
     body.innerHTML = '<p class="wk-muted">Chargement…</p>';
-    ({ ventes: renderVentes, invendues: renderUnsold, chaine: renderChain, tri: renderTri, reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+    ({ ventes: renderVentes, invendues: renderUnsold, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
   }
 
   const leftStr = (a, now) => { const m = Math.max(0, Math.round((new Date(a.expires_at).getTime() - now) / 60e3)); return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60}` : `${Math.floor(m / 1440)} j`; };
@@ -1097,7 +1098,7 @@
   logo.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none';
   logo.onerror = () => { logo.remove(); fab.textContent = 'P'; };
   logo.src = LOGO; fab.appendChild(logo); fab.style.padding = '0'; fab.style.overflow = 'hidden';
-  fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(settings.modRelist ? 'invendues' : 'reglages');
+  fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(window.__merlinClan && window.__merlinClan.ok() ? 'clan' : settings.modRelist ? 'invendues' : 'reglages');
   applyTouchFlag(); applyHideFlags(); makeDraggable(fab);
   if (settings.neverSellRadar) refreshRadar();
   if (loadJSON(sessionStorage, REVIEW_KEY, null) && new URLSearchParams(location.search).get('carte')) { renderChainBar(); openSellFormOrSkip(); }
@@ -1174,6 +1175,57 @@
     const typed = prompt('Précurseurs : quel est ton pseudo dans Wikingdom ? (une seule fois)');
     if (typed && typed.trim()) { st.pseudo = typed.trim(); save(st); return st.pseudo; }
     return null;
+  }
+
+  // ───────────── Onglet « Clan » (chef, officiers, Morricette) : quêtes et attaques du jour de chacun ─────────────
+  // Le grade est lu dans le jeu (liste du clan) ; Morricette (rôle Ingénieur, Discord seulement) est ajouté à la main.
+  const STAFF_KEY = 'precurseurs.staff.v1';
+  const STAFF_EXTRA = ['morricette'];
+  let staffState = (() => { try { return JSON.parse(localStorage.getItem(STAFF_KEY)) || {}; } catch { return {}; } })();
+  async function checkStaff() {
+    if (Date.now() - (staffState.at || 0) < 60 * 60 * 1000 && staffState.pseudo) return staffState.ok;
+    try {
+      const pseudo = load().pseudo || await autoPseudo();
+      if (!pseudo) return false;
+      const me = await fetch('/api/me/clan', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+      const slug = me && me.clan && me.clan.slug;
+      let role = '';
+      if (slug) {
+        const j = await fetch('/api/clans/' + encodeURIComponent(slug), { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
+        const m = j && (j.members || []).find(x => (x.username || '').toLowerCase() === pseudo.toLowerCase());
+        role = (m && m.role) || '';
+      }
+      const ok = STAFF_EXTRA.includes(pseudo.toLowerCase()) || /chef|officier|leader|officer/i.test(role);
+      staffState = { at: Date.now(), pseudo, role, ok };
+      localStorage.setItem(STAFF_KEY, JSON.stringify(staffState));
+      return ok;
+    } catch { return !!staffState.ok; }
+  }
+  checkStaff();
+  window.__merlinClan = { ok: () => !!staffState.ok, render: b => renderClan(b) };   // pont vers le panneau (autre module)
+
+  async function renderClan(body) {
+    const pseudo = staffState.pseudo || load().pseudo || await autoPseudo();
+    const r = await post(BOT_URL.replace(/\/$/, '') + '/api/etat', { cle: CLE_DU_CLAN, pseudo });
+    if (!document.body.contains(body)) return;
+    if (!r || !r.ok) { body.innerHTML = `<p>${(r && r.erreur) || 'Merlin ne répond pas.'}</p>`; return; }
+    const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const onlyLate = localStorage.getItem('precurseurs.clanOnlyLate') === '1';
+    const qOf = m => m.quetes == null ? null : m.quetes;
+    const late = m => (qOf(m) == null || qOf(m) < 3) || (r.duels && m.attaques < 3);
+    let rows = r.membres.slice();
+    const score = m => (qOf(m) == null ? 1 : qOf(m)) + (r.duels ? m.attaques : 3);
+    rows.sort((a, b) => score(a) - score(b) || a.pseudo.localeCompare(b.pseudo, 'fr'));
+    if (onlyLate) rows = rows.filter(late);
+    const cell = (k, est, unknown) => unknown ? '<span class="wk-muted">?</span>' : k >= 3 ? '✅ 3/3' : k > 0 ? `⏳ ${est ? '≈' : ''}${k}/3` : '❌ 0/3';
+    const nQ = r.membres.filter(m => qOf(m) >= 3).length, nA = r.duels ? r.membres.filter(m => m.attaques >= 3).length : 0;
+    const t = r.releve ? new Date(r.releve).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : null;
+    body.innerHTML = `<p class="wk-muted">📜 Quêtes : <b>${nQ}/${r.membres.length}</b> ont fini${r.duels ? ` · ⚔️ Duels : <b>${nA}/${r.membres.length}</b> ont fait leurs 3 attaques` : ''}${t ? ` · relevé du jeu à ${t}` : ' · pas encore de relevé du jeu aujourd\'hui'}</p>
+      <p><label class="chk"><input type="checkbox" id="wk-cl-late" ${onlyLate ? 'checked' : ''}> Seulement ceux qui n'ont pas fini</label> <button class="wk-mini" id="wk-cl-re">Actualiser</button></p>
+      ${rows.map(m => `<div class="wk-row" style="grid-template-columns:1fr auto${r.duels ? ' auto' : ''}"><span class="t">${esc(m.pseudo)}${/chef|officier/i.test(m.role) ? ` <span class="wk-muted">· ${esc(m.role)}</span>` : ''}</span><span class="n" title="Quêtes du jour">📜 ${cell(qOf(m), false, qOf(m) == null)}</span>${r.duels ? `<span class="n" title="Attaques des Duels">⚔️ ${cell(m.attaques, !m.exact, false)}</span>` : ''}</div>`).join('') || '<p>Tout le monde a fini ✅</p>'}
+      <p class="wk-muted">« ? » = pas encore de relevé d'hier pour ce joueur · ≈ = estimé (exact pour ceux qui ont le script).</p>`;
+    body.querySelector('#wk-cl-late').onchange = e => { localStorage.setItem('precurseurs.clanOnlyLate', e.target.checked ? '1' : '0'); renderClan(body); };
+    body.querySelector('#wk-cl-re').onclick = () => { body.innerHTML = '<p class="wk-muted">Chargement…</p>'; renderClan(body); };
   }
 
   function post(url, data) {
