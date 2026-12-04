@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.24
+// @version      0.9.25
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1204,27 +1204,39 @@
   checkStaff();
   window.__merlinClan = { ok: () => !!staffState.ok, render: b => renderClan(b) };   // pont vers le panneau (autre module)
 
-  // Vue choisie : jour (avec décalage), semaine, mois
-  const clanView = (() => { try { return JSON.parse(localStorage.getItem('precurseurs.clanView')) || { mode: 'jour', off: 0 }; } catch { return { mode: 'jour', off: 0 }; } })();
-  const saveView = () => localStorage.setItem('precurseurs.clanView', JSON.stringify(clanView));
+  // Vue choisie : un jour précis (sélecteur de date) + mode « Jour » ou total « Semaine » / « Mois » autour de ce jour
   const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const todayIso = () => iso(new Date());
+  const clanView = (() => { try { const v = JSON.parse(localStorage.getItem('precurseurs.clanView.v2')) || {}; return { mode: v.mode || 'jour', day: v.day || todayIso() }; } catch { return { mode: 'jour', day: todayIso() }; } })();
+  const saveView = () => localStorage.setItem('precurseurs.clanView.v2', JSON.stringify(clanView));
+  const dOf = s2 => new Date(s2 + 'T12:00:00');
   function clanRange() {
-    const t = new Date(); t.setHours(12, 0, 0, 0);
-    if (clanView.mode === 'semaine') { const m = new Date(t); m.setDate(t.getDate() - ((t.getDay() + 6) % 7) + 7 * clanView.off); const e = new Date(m); e.setDate(m.getDate() + 6); return [m, e]; }
-    if (clanView.mode === 'mois') { const m = new Date(t.getFullYear(), t.getMonth() + clanView.off, 1, 12); const e = new Date(t.getFullYear(), t.getMonth() + clanView.off + 1, 0, 12); return [m, e]; }
-    const d = new Date(t); d.setDate(t.getDate() + clanView.off); return [d, d];
+    const t = dOf(clanView.day);
+    if (clanView.mode === 'semaine') { const m = new Date(t); m.setDate(t.getDate() - ((t.getDay() + 6) % 7)); const e = new Date(m); e.setDate(m.getDate() + 6); return [m, e]; }
+    if (clanView.mode === 'mois') return [new Date(t.getFullYear(), t.getMonth(), 1, 12), new Date(t.getFullYear(), t.getMonth() + 1, 0, 12)];
+    return [t, t];
   }
   function clanHead(label) {
-    const b = (m, l) => `<button class="wk-mini" data-cv="${m}" ${clanView.mode === m ? 'style="background:#e8b84a;color:#0b1a2e"' : ''}>${l}</button>`;
-    return `<p style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${b('jour', 'Jour')}${b('semaine', 'Semaine')}${b('mois', 'Mois')}
-      <span style="flex:1"></span><button class="wk-mini" data-cv-off="-1" title="Précédent">‹</button> <b>${label}</b> <button class="wk-mini" data-cv-off="1" ${clanView.off >= 0 ? 'disabled' : ''} title="Suivant">›</button></p>`;
+    const big = 'font:700 18px/1 system-ui,sans-serif;padding:6px 14px;border-radius:10px;border:1px solid #e8b84a88;background:#0b1a2e;color:#e8b84a;cursor:pointer';
+    const sel = 'background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff33;border-radius:8px;padding:6px 8px;font:600 14px system-ui,sans-serif';
+    return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 8px">
+      <button data-cv-off="-1" title="Jour précédent" style="${big}">‹</button>
+      <input type="date" id="wk-cv-day" value="${clanView.day}" max="${todayIso()}" style="${sel}">
+      <button data-cv-off="1" title="Jour suivant" style="${big}" ${clanView.day >= todayIso() ? 'disabled' : ''}>›</button>
+      <select id="wk-cv-mode" style="${sel}">${[['jour', 'Le jour choisi'], ['semaine', 'Total de la semaine'], ['mois', 'Total du mois']].map(([k, l]) => `<option value="${k}" ${clanView.mode === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      ${clanView.day !== todayIso() ? `<button class="wk-mini" id="wk-cv-today">Aujourd'hui</button>` : ''}
+      <span class="wk-muted">${label}</span></div>`;
   }
   function bindHead(body) {
-    body.querySelectorAll('[data-cv]').forEach(x => x.onclick = () => { clanView.mode = x.dataset.cv; clanView.off = 0; saveView(); renderClan(body); });
-    body.querySelectorAll('[data-cv-off]').forEach(x => x.onclick = () => { clanView.off = Math.min(0, clanView.off + Number(x.dataset.cvOff)); saveView(); renderClan(body); });
+    const go = () => { saveView(); renderClan(body); };
+    body.querySelectorAll('[data-cv-off]').forEach(x => x.onclick = () => { const d = dOf(clanView.day); d.setDate(d.getDate() + Number(x.dataset.cvOff)); const v = iso(d); if (v <= todayIso()) { clanView.day = v; go(); } });
+    const di = body.querySelector('#wk-cv-day'); if (di) di.onchange = () => { if (di.value && di.value <= todayIso()) { clanView.day = di.value; go(); } };
+    const ms = body.querySelector('#wk-cv-mode'); if (ms) ms.onchange = () => { clanView.mode = ms.value; go(); };
+    const td = body.querySelector('#wk-cv-today'); if (td) td.onclick = () => { clanView.day = todayIso(); go(); };
   }
   async function renderClan(body) {
-    if (clanView.mode === 'jour' && clanView.off === 0) return renderClanLive(body);
+    if (clanView.day > todayIso()) clanView.day = todayIso();
+    if (clanView.mode === 'jour' && clanView.day === todayIso()) return renderClanLive(body);
     return renderClanHisto(body);
   }
   async function renderClanHisto(body) {
@@ -1233,7 +1245,7 @@
     const r = await post(BOT_URL.replace(/\/$/, '') + '/api/historique', { cle: CLE_DU_CLAN, pseudo, du: iso(du), au: iso(au) });
     if (!document.body.contains(body)) return;
     const fmtD = d => d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
-    const label = clanView.mode === 'jour' ? fmtD(du) : clanView.mode === 'semaine' ? `${fmtD(du)} → ${fmtD(au)}` : du.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+    const label = clanView.mode === 'jour' ? '' : clanView.mode === 'semaine' ? `du ${fmtD(du)} au ${fmtD(au)}` : du.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
     if (!r || !r.ok) { body.innerHTML = clanHead(label) + `<p>${(r && r.erreur) || 'Merlin ne répond pas.'}</p>`; bindHead(body); return; }
     const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
     const days = r.jours.filter(j => j.jour <= iso(new Date()));
@@ -1270,7 +1282,7 @@
     const cell = (k, est, unknown) => unknown ? '<span class="wk-muted">?</span>' : k >= 3 ? '✅ 3/3' : k > 0 ? `⏳ ${est ? '≈' : ''}${k}/3` : '❌ 0/3';
     const nQ = r.membres.filter(m => qOf(m) >= 3).length, nA = r.duels ? r.membres.filter(m => m.attaques >= 3).length : 0;
     const t = r.releve ? new Date(r.releve).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : null;
-    body.innerHTML = clanHead("Aujourd'hui") + `<p class="wk-muted">📜 Quêtes : <b>${nQ}/${r.membres.length}</b> ont fini${r.duels ? ` · ⚔️ Duels : <b>${nA}/${r.membres.length}</b> ont fait leurs 3 attaques` : ''}${t ? ` · relevé du jeu à ${t}` : ' · pas encore de relevé du jeu aujourd\'hui'}</p>
+    body.innerHTML = clanHead('') + `<p class="wk-muted">📜 Quêtes : <b>${nQ}/${r.membres.length}</b> ont fini${r.duels ? ` · ⚔️ Duels : <b>${nA}/${r.membres.length}</b> ont fait leurs 3 attaques` : ''}${t ? ` · relevé du jeu à ${t}` : ' · pas encore de relevé du jeu aujourd\'hui'}</p>
       <p><label class="chk"><input type="checkbox" id="wk-cl-late" ${onlyLate ? 'checked' : ''}> Seulement ceux qui n'ont pas fini</label> <button class="wk-mini" id="wk-cl-re">Actualiser</button></p>
       ${rows.map(m => `<div class="wk-row" style="grid-template-columns:1fr auto${r.duels ? ' auto' : ''}"><span class="t">${esc(m.pseudo)}${/chef|officier/i.test(m.role) ? ` <span class="wk-muted">· ${esc(m.role)}</span>` : ''}</span><span class="n" title="Quêtes du jour">📜 ${cell(qOf(m), false, qOf(m) == null)}</span>${r.duels ? `<span class="n" title="Attaques des Duels">⚔️ ${cell(m.attaques, !m.exact, false)}</span>` : ''}</div>`).join('') || '<p>Tout le monde a fini ✅</p>'}
       <p class="wk-muted">« ? » = pas encore de relevé d'hier pour ce joueur · ≈ = estimé (exact pour ceux qui ont le script).</p>`;
