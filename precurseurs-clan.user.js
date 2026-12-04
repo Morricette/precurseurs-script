@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.23
+// @version      0.9.24
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1204,7 +1204,57 @@
   checkStaff();
   window.__merlinClan = { ok: () => !!staffState.ok, render: b => renderClan(b) };   // pont vers le panneau (autre module)
 
+  // Vue choisie : jour (avec décalage), semaine, mois
+  const clanView = (() => { try { return JSON.parse(localStorage.getItem('precurseurs.clanView')) || { mode: 'jour', off: 0 }; } catch { return { mode: 'jour', off: 0 }; } })();
+  const saveView = () => localStorage.setItem('precurseurs.clanView', JSON.stringify(clanView));
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  function clanRange() {
+    const t = new Date(); t.setHours(12, 0, 0, 0);
+    if (clanView.mode === 'semaine') { const m = new Date(t); m.setDate(t.getDate() - ((t.getDay() + 6) % 7) + 7 * clanView.off); const e = new Date(m); e.setDate(m.getDate() + 6); return [m, e]; }
+    if (clanView.mode === 'mois') { const m = new Date(t.getFullYear(), t.getMonth() + clanView.off, 1, 12); const e = new Date(t.getFullYear(), t.getMonth() + clanView.off + 1, 0, 12); return [m, e]; }
+    const d = new Date(t); d.setDate(t.getDate() + clanView.off); return [d, d];
+  }
+  function clanHead(label) {
+    const b = (m, l) => `<button class="wk-mini" data-cv="${m}" ${clanView.mode === m ? 'style="background:#e8b84a;color:#0b1a2e"' : ''}>${l}</button>`;
+    return `<p style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${b('jour', 'Jour')}${b('semaine', 'Semaine')}${b('mois', 'Mois')}
+      <span style="flex:1"></span><button class="wk-mini" data-cv-off="-1" title="Précédent">‹</button> <b>${label}</b> <button class="wk-mini" data-cv-off="1" ${clanView.off >= 0 ? 'disabled' : ''} title="Suivant">›</button></p>`;
+  }
+  function bindHead(body) {
+    body.querySelectorAll('[data-cv]').forEach(x => x.onclick = () => { clanView.mode = x.dataset.cv; clanView.off = 0; saveView(); renderClan(body); });
+    body.querySelectorAll('[data-cv-off]').forEach(x => x.onclick = () => { clanView.off = Math.min(0, clanView.off + Number(x.dataset.cvOff)); saveView(); renderClan(body); });
+  }
   async function renderClan(body) {
+    if (clanView.mode === 'jour' && clanView.off === 0) return renderClanLive(body);
+    return renderClanHisto(body);
+  }
+  async function renderClanHisto(body) {
+    const pseudo = staffState.pseudo || load().pseudo || await autoPseudo();
+    const [du, au] = clanRange();
+    const r = await post(BOT_URL.replace(/\/$/, '') + '/api/historique', { cle: CLE_DU_CLAN, pseudo, du: iso(du), au: iso(au) });
+    if (!document.body.contains(body)) return;
+    const fmtD = d => d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
+    const label = clanView.mode === 'jour' ? fmtD(du) : clanView.mode === 'semaine' ? `${fmtD(du)} → ${fmtD(au)}` : du.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+    if (!r || !r.ok) { body.innerHTML = clanHead(label) + `<p>${(r && r.erreur) || 'Merlin ne répond pas.'}</p>`; bindHead(body); return; }
+    const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const days = r.jours.filter(j => j.jour <= iso(new Date()));
+    const col = v => v == null ? '#ffffff22' : v >= 3 ? '#4caf7a' : v > 0 ? '#e8b84a' : '#d9534f';
+    const sq = (v, t) => `<span title="${t}" style="display:inline-block;width:${days.length > 10 ? 9 : 14}px;height:${days.length > 10 ? 9 : 14}px;border-radius:3px;background:${col(v)};margin:1px"></span>`;
+    const stats = m => { let q = 0, qn = 0, a = 0, an = 0, dg = 0; for (const j of days) { const x = m.jours[j.jour]; if (x && x.q != null) { q += x.q; qn += 3; } if (j.duel && x && x.a != null) { a += x.a; an += 3; } if (x && x.d) dg += x.d; } return { q, qn, a, an, dg }; };
+    const sortLow = localStorage.getItem('precurseurs.clanSort') !== 'haut';
+    const rows = r.membres.map(m => ({ m, s: stats(m) })).sort((x, y) => { const px = x.s.qn ? x.s.q / x.s.qn : 1, py = y.s.qn ? y.s.q / y.s.qn : 1; return (sortLow ? px - py : py - px) || x.m.pseudo.localeCompare(y.m.pseudo, 'fr'); });
+    const anyDuel = days.some(j => j.duel);
+    const pct = (a, b) => b ? Math.round(a * 100 / b) + ' %' : '—';
+    body.innerHTML = clanHead(label) + `<p class="wk-muted">Historique gardé ${r.garde} jours${r.debut ? ` · depuis le ${new Date(r.debut + 'T12:00').toLocaleDateString('fr-FR')}` : ''} · <a href="#" id="wk-cl-sort">${sortLow ? 'moins actifs en haut' : 'plus réguliers en haut'}</a> · clic sur un nom = détail</p>
+      <p class="wk-muted">📜 quêtes : <span style="color:#4caf7a">■</span> 3/3 <span style="color:#e8b84a">■</span> 1-2 <span style="color:#d9534f">■</span> 0 <span style="opacity:.4">■</span> inconnu${anyDuel ? ' · ⚔️ ligne du dessous : attaques des Duels' : ''}</p>` +
+      rows.map(({ m, s }) => `<div class="wk-row" style="grid-template-columns:1fr auto" data-who="${esc(m.pseudo)}"><span class="t" style="cursor:pointer">${esc(m.pseudo)}${/chef|officier/i.test(m.role) ? ` <span class="wk-muted">· ${esc(m.role)}</span>` : ''}<br>
+        <span>${days.map(j => sq(m.jours[j.jour] && m.jours[j.jour].q, `${j.jour} · quêtes ${m.jours[j.jour] && m.jours[j.jour].q != null ? m.jours[j.jour].q + '/3' : '?'}`)).join('')}</span>${anyDuel ? `<br><span>${days.map(j => j.duel ? sq(m.jours[j.jour] && m.jours[j.jour].a, `${j.jour} · attaques ${m.jours[j.jour] && m.jours[j.jour].a != null ? m.jours[j.jour].a + '/3' : '?'}`) : `<span style="display:inline-block;width:${days.length > 10 ? 9 : 14}px;margin:1px"></span>`).join('')}</span>` : ''}</span>
+        <span class="n">📜 ${s.q}/${s.qn} <span class="wk-muted">${pct(s.q, s.qn)}</span>${s.an ? `<br>⚔️ ${s.a}/${s.an}${s.dg ? ` · ${s.dg.toLocaleString('fr-FR')} dégâts` : ''}` : ''}</span></div>
+        <div class="wk-detail" data-for="${esc(m.pseudo)}" hidden>${days.slice().reverse().map(j => { const x = m.jours[j.jour] || {}; return `<div class="wk-muted" style="padding:2px 8px">${new Date(j.jour + 'T12:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })} : 📜 ${x.q != null ? x.q + '/3' : '?'}${j.duel ? ` · ⚔️ ${x.a != null ? (x.ax ? '' : '≈') + x.a + '/3' : '?'}${x.d ? ` · ${x.d.toLocaleString('fr-FR')} dégâts` : ''}` : ''}</div>`; }).join('')}</div>`).join('');
+    bindHead(body);
+    body.querySelector('#wk-cl-sort').onclick = e => { e.preventDefault(); localStorage.setItem('precurseurs.clanSort', sortLow ? 'haut' : 'bas'); renderClan(body); };
+    body.querySelectorAll('[data-who] .t').forEach(t => t.onclick = () => { const det = body.querySelector(`.wk-detail[data-for="${t.closest('[data-who]').dataset.who}"]`); if (det) det.hidden = !det.hidden; });
+  }
+  async function renderClanLive(body) {
     const pseudo = staffState.pseudo || load().pseudo || await autoPseudo();
     const r = await post(BOT_URL.replace(/\/$/, '') + '/api/etat', { cle: CLE_DU_CLAN, pseudo });
     if (!document.body.contains(body)) return;
@@ -1220,10 +1270,11 @@
     const cell = (k, est, unknown) => unknown ? '<span class="wk-muted">?</span>' : k >= 3 ? '✅ 3/3' : k > 0 ? `⏳ ${est ? '≈' : ''}${k}/3` : '❌ 0/3';
     const nQ = r.membres.filter(m => qOf(m) >= 3).length, nA = r.duels ? r.membres.filter(m => m.attaques >= 3).length : 0;
     const t = r.releve ? new Date(r.releve).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : null;
-    body.innerHTML = `<p class="wk-muted">📜 Quêtes : <b>${nQ}/${r.membres.length}</b> ont fini${r.duels ? ` · ⚔️ Duels : <b>${nA}/${r.membres.length}</b> ont fait leurs 3 attaques` : ''}${t ? ` · relevé du jeu à ${t}` : ' · pas encore de relevé du jeu aujourd\'hui'}</p>
+    body.innerHTML = clanHead("Aujourd'hui") + `<p class="wk-muted">📜 Quêtes : <b>${nQ}/${r.membres.length}</b> ont fini${r.duels ? ` · ⚔️ Duels : <b>${nA}/${r.membres.length}</b> ont fait leurs 3 attaques` : ''}${t ? ` · relevé du jeu à ${t}` : ' · pas encore de relevé du jeu aujourd\'hui'}</p>
       <p><label class="chk"><input type="checkbox" id="wk-cl-late" ${onlyLate ? 'checked' : ''}> Seulement ceux qui n'ont pas fini</label> <button class="wk-mini" id="wk-cl-re">Actualiser</button></p>
       ${rows.map(m => `<div class="wk-row" style="grid-template-columns:1fr auto${r.duels ? ' auto' : ''}"><span class="t">${esc(m.pseudo)}${/chef|officier/i.test(m.role) ? ` <span class="wk-muted">· ${esc(m.role)}</span>` : ''}</span><span class="n" title="Quêtes du jour">📜 ${cell(qOf(m), false, qOf(m) == null)}</span>${r.duels ? `<span class="n" title="Attaques des Duels">⚔️ ${cell(m.attaques, !m.exact, false)}</span>` : ''}</div>`).join('') || '<p>Tout le monde a fini ✅</p>'}
       <p class="wk-muted">« ? » = pas encore de relevé d'hier pour ce joueur · ≈ = estimé (exact pour ceux qui ont le script).</p>`;
+    bindHead(body);
     body.querySelector('#wk-cl-late').onchange = e => { localStorage.setItem('precurseurs.clanOnlyLate', e.target.checked ? '1' : '0'); renderClan(body); };
     body.querySelector('#wk-cl-re').onclick = () => { body.innerHTML = '<p class="wk-muted">Chargement…</p>'; renderClan(body); };
   }
