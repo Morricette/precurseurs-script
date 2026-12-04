@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.21
+// @version      0.9.22
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1245,7 +1245,7 @@
     if (CLE_DU_CLAN === 'A_REMPLIR') return;
     let last = {};
     try { last = JSON.parse(localStorage.getItem(CLAN_KEY)) || {}; } catch {}
-    if (Date.now() - (last.at || 0) < 5 * 60 * 1000) return;   // jamais plus d'une lecture toutes les 5 min
+    if (Date.now() - (last.at || 0) < (last.duel ? 3 : 5) * 60 * 1000) return;   // une lecture toutes les 5 min au plus (3 min pendant les Duels)
     try {
       const me = await fetch('/api/me/clan', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : null);
       const slug = me && me.clan && me.clan.slug;
@@ -1257,13 +1257,21 @@
       const sig = JSON.stringify([j.week && j.week.rank, j.week && j.week.index, j.week_end, members.map(m => m.points)]);
       const due = sig !== last.sig || Date.now() - (last.sent || 0) > 30 * 60 * 1000;
       last.at = Date.now();
+      const deck = j.week_end && j.week_end.deck;
+      last.duel = !!(j.week_end && j.week_end.calendar && j.week_end.calendar.state === 'ouvert');
+      // Duels : ton nombre d'attaques du jour (le jeu ne le montre qu'à toi) → compteur exact dans Merlin
+      let moi = null;
+      if (deck && typeof deck.mine_today === 'number') {
+        const pseudo = load().pseudo || await autoPseudo();
+        if (pseudo) moi = { pseudo, attaques: deck.mine_today };
+      }
       if (due) {
-        const r = await post(BOT_URL.replace(/\/$/, '') + '/api/clan', { cle: CLE_DU_CLAN, clan });
+        const r = await post(BOT_URL.replace(/\/$/, '') + '/api/clan', { cle: CLE_DU_CLAN, clan, moi });
         if (r && r.ok) { last.sig = sig; last.sent = Date.now(); }
       }
       try { localStorage.setItem(CLAN_KEY, JSON.stringify(last)); } catch {}
     } catch {}
   }
   setTimeout(relayClan, 4000);
-  setInterval(relayClan, 10 * 60 * 1000);
+  setInterval(relayClan, 3 * 60 * 1000);   // relayClan décide lui-même s'il est temps (5 min, 3 pendant les Duels)
 })();
