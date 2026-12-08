@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.25
+// @version      0.9.26
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -52,6 +52,9 @@
     chainMinCote: 10,          // ne pas proposer sous X crowns de cote
     fabPos: null,              // position du bouton WK { right, bottom }
     fabLock: false,            // bouton verrouillé (ne se déplace plus)
+    tabVentes: true,           // onglet « Mes ventes »
+    tabPaquets: true,          // onglet « Paquets » (statistiques de drop)
+    packPeriod: 'tout',
   };
   const RARITIES = ['C', 'PC', 'R', 'SR', 'UR', 'L'];
   const RARITY_LABEL = { C: 'Commune', PC: 'Peu commune', R: 'Rare', SR: 'Super rare', UR: 'Ultra rare', L: 'Légendaire' };
@@ -141,8 +144,36 @@
       if (/\/api\/market\/auctions\?/.test(u) && !/scope=mine|page_id=/.test(u)) { const p = new URL(u, location.origin); const next = p.pathname + p.search; if (next !== lastMarketUrl) { lastMarketUrl = next; marketFeed.at = 0; } }
     } catch {}
     const done = () => { if (!isFeed) { gameInflight = Math.max(0, gameInflight - 1); lastGameActivity = Date.now(); } };
-    return _fetch.apply(this, arguments).then(r => { done(); return r; }, e => { done(); throw e; });
+    return _fetch.apply(this, arguments).then(r => {
+      done();
+      // Ouverture d'un paquet ou du tirage quotidien : on compte les raretés (un seul lot, sur cet appareil)
+      try { if (/\/api\/(packs|daily)\/open\b/.test(u) && r.ok) r.clone().json().then(recordPack).catch(() => {}); } catch {}
+      return r;
+    }, e => { done(); throw e; });
   };
+
+  // ───────────────────────── Statistiques de drop (paquets + tirage quotidien, cet appareil) ─────────────────────────
+  const PACK_KEY = 'precurseurs.packStats.v1';   // compteur propre au script du clan (part de zéro)
+  function packLog() { try { return JSON.parse(localStorage.getItem(PACK_KEY)) || []; } catch { return []; } }
+  function recordPack(json) {
+    const cards = [], seen = new Set();
+    const walk = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 6) return;
+      if (Array.isArray(o)) { o.forEach(x => walk(x, depth + 1)); return; }
+      if (typeof o.rarity === 'string' && (o.page_id || o.id || o.title)) {
+        const k = o.copy || o.instance_id || o.copy_id || `${o.page_id}|${cards.length}`;
+        if (!seen.has(k)) { seen.add(k); cards.push(o); }
+        return;
+      }
+      for (const v of Object.values(o)) walk(v, depth + 1);
+    };
+    walk(json, 0);
+    if (!cards.length) return;
+    const log = packLog();
+    log.push({ t: Date.now(), r: cards.map(c => c.rarity).join(','), s: cards.filter(c => c.shiny).length, u: cards.filter(c => c.ultime).length });
+    while (log.length > 30000) log.shift();
+    try { localStorage.setItem(PACK_KEY, JSON.stringify(log)); } catch {}
+  }
 
   // Une seule requête du script à la fois, et seulement quand le jeu n'est pas lui-même en train de charger
   // (le navigateur limite les connexions par site : on laisse toujours la priorité à la page).
@@ -770,7 +801,11 @@
 
   function openPanel(tab) {
     activeTab = tab || activeTab;
-    const tabs = settings.modRelist ? [['invendues', 'Invendues'], ['reglages', 'Réglages']] : [['reglages', 'Réglages']];
+    const tabs = [];
+    if (settings.tabVentes) tabs.push(['ventes', 'Mes ventes']);
+    if (settings.modRelist) tabs.push(['invendues', 'Invendues']);
+    if (settings.tabPaquets) tabs.push(['paquets', 'Paquets']);
+    tabs.push(['reglages', 'Réglages']);
     if (window.__merlinClan && window.__merlinClan.ok()) tabs.unshift(['clan', 'Clan']);
     if (!panel) {
       panel = document.createElement('div'); panel.className = 'wk-panel';
@@ -786,7 +821,33 @@
     header.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === activeTab));
     const body = panel.querySelector('.wk-body');
     body.innerHTML = '<p class="wk-muted">Chargement…</p>';
-    ({ ventes: renderVentes, invendues: renderUnsold, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+    ({ ventes: renderVentes, invendues: renderUnsold, paquets: renderPackStats, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+  }
+
+  async function renderPackStats(body) {
+    const per = settings.packPeriod || 'tout';
+    const since = { tout: 0, mois: Date.now() - 30 * 864e5, semaine: Date.now() - 7 * 864e5, jour: new Date().setHours(0, 0, 0, 0) }[per] || 0;
+    const log = packLog(), list = log.filter(e => e.t >= since);
+    const rar = {}; let n = 0, sh = 0, ul = 0;
+    for (const e of list) { for (const x of e.r.split(',')) { if (!x) continue; rar[x] = (rar[x] || 0) + 1; n++; } sh += e.s || 0; ul += e.u || 0; }
+    const pct = (k, tot) => { const p = k / tot; const err = 1.96 * Math.sqrt(p * (1 - p) / tot); const f = v => (v * 100).toLocaleString('fr-FR', { maximumFractionDigits: v < 0.01 ? 2 : 1 }); return `${f(p)} % <span class="wk-muted">± ${f(err)}</span>`; };
+    const keys = [...RARITIES, ...Object.keys(rar).filter(k => !RARITIES.includes(k))];
+    const line = (lbl, c) => `<div class="wk-row" style="grid-template-columns:1fr auto auto">${lbl}<span class="n">${c.toLocaleString('fr-FR')}</span><span class="n">${pct(c, n)}</span></div>`;
+    body.innerHTML = `<p class="wk-muted" style="color:#f5d36b">📱💻 Statistiques de <b>cet appareil uniquement</b> (cet ordinateur ou ce téléphone) : un paquet ouvert sur un autre appareil n'est pas compté ici. Rien n'est envoyé à Merlin.</p>
+      <p>Période : <select id="wk-pk-per">${[['jour', "Aujourd'hui"], ['semaine', '7 derniers jours'], ['mois', '30 derniers jours'], ['tout', 'Tout']].map(([k, l]) => `<option value="${k}" ${k === per ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <span class="wk-muted">${log[0] ? ` · comptage depuis le ${new Date(log[0].t).toLocaleDateString('fr-FR')}` : ' · rien encore : ouvre un paquet ou ton tirage quotidien'}</span></p>
+      ${n ? `<h4>📦 Paquets et tirage quotidien — ${list.length.toLocaleString('fr-FR')} ouverture(s), ${n.toLocaleString('fr-FR')} cartes</h4>` +
+        keys.map(k => line(`<span><span class="wk-pill" data-r="${k}">${k}</span> ${RARITY_LABEL[k] || k}</span>`, rar[k] || 0)).join('') +
+        line('<span>✨ Brillantes</span>', sh) + line('<span>🌟 Ultimes</span>', ul)
+      : '<p class="wk-muted">Aucune ouverture enregistrée sur cette période.</p>'}
+      <p class="wk-muted">± = marge d'erreur (95 %) : plus il y a d'ouvertures, plus elle se resserre.</p>
+      <p><button class="wk-mini" id="wk-pk-reset">Remettre à zéro</button> <span id="wk-pk-confirm"></span></p>`;
+    body.querySelector('#wk-pk-per').onchange = e => { settings.packPeriod = e.target.value; saveJSON(localStorage, STORE_KEY, settings); renderPackStats(body); };
+    body.querySelector('#wk-pk-reset').onclick = () => {
+      const c = body.querySelector('#wk-pk-confirm');
+      c.innerHTML = 'Tout effacer ? <button class="wk-mini" id="wk-pk-yes">Oui, effacer</button>';
+      c.querySelector('#wk-pk-yes').onclick = () => { localStorage.removeItem(PACK_KEY); renderPackStats(body); };
+    };
   }
 
   const leftStr = (a, now) => { const m = Math.max(0, Math.round((new Date(a.expires_at).getTime() - now) / 60e3)); return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60}` : `${Math.floor(m / 1440)} j`; };
@@ -974,6 +1035,9 @@
       <h4>Fonctions</h4>
       <label class="chk"><input type="checkbox" id="wk-badges" ${settings.badges ? 'checked' : ''}> <b>Cotes</b> : badge de cote sur les cartes visibles (collection, marché)</label>
       <label class="chk" style="margin-left:24px"><input type="checkbox" id="wk-packs" ${settings.modPacks ? 'checked' : ''}> … et sur les cartes tirées d'un paquet</label>
+      <h4>Onglets</h4>
+      <label class="chk"><input type="checkbox" id="wk-tab-ventes" ${settings.tabVentes ? 'checked' : ''}> Onglet <b>Mes ventes</b> (ventes en cours, offres, celles qui finissent dans l'heure)</label>
+      <label class="chk"><input type="checkbox" id="wk-tab-paquets" ${settings.tabPaquets ? 'checked' : ''}> Onglet <b>Paquets</b> (statistiques de drop de cet appareil)</label>
       <h4>Bouton</h4>
       <label class="chk"><input type="checkbox" id="wk-lock" ${settings.fabLock ? 'checked' : ''}> Verrouiller le bouton à sa place (on ne peut plus le déplacer)</label>
       <p><button class="wk-mini" type="button" id="wk-fab-reset">Remettre le bouton en bas à droite</button> <span class="wk-muted">Il reste toujours visible, même si tu redimensionnes la fenêtre.</span></p>
@@ -984,8 +1048,12 @@
       <p class="wk-muted">${(settings.neverSellIds || []).length} carte(s) marquée(s) avec le bouton « Ne jamais vendre » de leur fiche. <button class="wk-mini" type="button" id="wk-never-clear">Tout démarquer</button></p>
       <p><button class="wk-btn" id="wk-save">Enregistrer</button> <button class="wk-btn line" id="wk-clear">Vider le cache des cotes</button></p>
       <p class="wk-muted">${Object.keys(cotes).length} cote(s) en cache. Le script ne vend et n'enchérit jamais à ta place.</p></div>`;
+    // Onglets : enregistrés dès qu'on coche
+    const tabSave = () => { settings.tabVentes = body.querySelector('#wk-tab-ventes').checked; settings.tabPaquets = body.querySelector('#wk-tab-paquets').checked; saveJSON(localStorage, STORE_KEY, settings); openPanel('reglages'); };
+    body.querySelector('#wk-tab-ventes').onchange = tabSave; body.querySelector('#wk-tab-paquets').onchange = tabSave;
     body.querySelector('#wk-save').onclick = () => {
       const chk = id => body.querySelector('#' + id).checked;
+      settings.tabVentes = chk('wk-tab-ventes'); settings.tabPaquets = chk('wk-tab-paquets');
       settings.fabLock = chk('wk-lock'); settings.badges = chk('wk-badges'); settings.modPacks = chk('wk-packs') && settings.badges;
       settings.neverSellKeywords = body.querySelector('#wk-never').value; settings.neverSellRadar = chk('wk-radar');
       Object.assign(settings, CLAN_OFF);
@@ -1098,7 +1166,7 @@
   logo.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none';
   logo.onerror = () => { logo.remove(); fab.textContent = 'P'; };
   logo.src = LOGO; fab.appendChild(logo); fab.style.padding = '0'; fab.style.overflow = 'hidden';
-  fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(window.__merlinClan && window.__merlinClan.ok() ? 'clan' : settings.modRelist ? 'invendues' : 'reglages');
+  fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(window.__merlinClan && window.__merlinClan.ok() ? 'clan' : settings.tabVentes ? 'ventes' : settings.tabPaquets ? 'paquets' : 'reglages');
   applyTouchFlag(); applyHideFlags(); makeDraggable(fab);
   if (settings.neverSellRadar) refreshRadar();
   if (loadJSON(sessionStorage, REVIEW_KEY, null) && new URLSearchParams(location.search).get('carte')) { renderChainBar(); openSellFormOrSkip(); }
