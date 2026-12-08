@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.26
+// @version      0.9.27
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -852,9 +852,27 @@
 
   const leftStr = (a, now) => { const m = Math.max(0, Math.round((new Date(a.expires_at).getTime() - now) / 60e3)); return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60}` : `${Math.floor(m / 1440)} j`; };
 
+  // Ventes en cours seulement : le jeu les donne en premier, on s'arrête à la première vente terminée
+  // (2 ou 3 requêtes au lieu de relire tout l'historique).
+  let activeMem = null;
+  async function getActiveSales(force) {
+    if (!force && activeMem && Date.now() - activeMem.at < 60e3) return activeMem;
+    const list = []; let after = null, guard = 0;
+    do {
+      const d = await getJSON('/api/market/auctions?scope=mine&sort=ending' + (after ? '&after=' + encodeURIComponent(after) : ''));
+      const page = d.auctions || [];
+      const act = page.filter(a => a.status === 'active');
+      list.push(...act);
+      if (!page.length || act.length < page.length) break;   // une vente terminée : les suivantes le sont aussi
+      after = d.next || null;
+      if (after) await sleep(settings.delayMs);
+    } while (after && ++guard < 20);
+    return (activeMem = { auctions: list, at: Date.now() });
+  }
+
   async function renderVentes(body) {
-    if (!mineIsFresh(getMineCached())) body.innerHTML = `<p class="wk-muted">Première lecture de l'historique au rythme réglé (${settings.delayMs} ms par page)… <span id="wk-prog">0</span> vente(s) lues.</p>`;
-    const [{ auctions, serverTime, at }, medians] = await Promise.all([getMySales(false, n => { const el = body.querySelector('#wk-prog'); if (el) el.textContent = n; }), getMedians()]);
+    if (!activeMem) body.innerHTML = '<p class="wk-muted">Lecture de tes ventes en cours…</p>';
+    const [{ auctions, at }, medians] = await Promise.all([getActiveSales(false), getMedians()]);
     if (!document.body.contains(body)) return;
     const now = Date.now();
     const active = auctions.filter(a => a.status === 'active' && new Date(a.expires_at).getTime() > now);
@@ -869,7 +887,7 @@
     body.innerHTML = `<div class="wk-stats"><div><b>${active.length}</b>ventes en cours</div><div><b>${withBid.length}</b>avec offre</div><div><b>${noBid.length}</b>sans offre</div><div><b>${fmt(engaged)}</b>crowns en offres reçues</div><div><b>${soon.length}</b>finissent dans l'heure</div></div>
       <h4>Finissent dans l'heure</h4>${soon.map(row).join('') || '<p class="wk-muted">Aucune.</p>'}
       <h4>Sans offre (plus anciennes d'abord)</h4>${noBid.slice(0, 60).map(row).join('') || '<p class="wk-muted">Aucune.</p>'}`;
-    refreshBar(body, at, 'ventes');
+    { const bar = document.createElement('p'); bar.className = 'wk-muted wk-refresh'; bar.innerHTML = `Ventes en cours lues ${sinceStr(at)} <button class="wk-mini" type="button">Actualiser</button>`; bar.querySelector('button').onclick = async () => { body.innerHTML = '<p class="wk-muted">Lecture de tes ventes en cours…</p>'; await getActiveSales(true); if (document.body.contains(body)) openPanel('ventes'); }; body.prepend(bar); }
   }
 
   // Onglet Invendues : ventes échues sans acheteur (7 jours), une ligne par carte, bouton « Remettre en vente »
