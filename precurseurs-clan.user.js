@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.27
+// @version      0.9.28
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1181,9 +1181,9 @@
   // Logo du serveur Discord des Précurseurs ; « P » si l'image ne charge pas
   const LOGO = 'https://raw.githubusercontent.com/Morricette/precurseurs-script/main/logo.png';
   const logo = new Image(); logo.alt = 'P'; logo.draggable = false;
-  logo.style.cssText = 'width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none';
+  logo.style.cssText = 'width:100%;height:100%;box-sizing:border-box;padding:3px;border-radius:50%;object-fit:contain;display:block;pointer-events:none';   // dézoomé : l'emblème entier, avec une petite marge
   logo.onerror = () => { logo.remove(); fab.textContent = 'P'; };
-  logo.src = LOGO; fab.appendChild(logo); fab.style.padding = '0'; fab.style.overflow = 'hidden';
+  logo.src = LOGO; fab.appendChild(logo); fab.style.padding = '0'; fab.style.overflow = 'hidden'; fab.style.background = '#0b1a2f';
   fab.onclick = () => panel ? (panel.remove(), panel = null) : openPanel(window.__merlinClan && window.__merlinClan.ok() ? 'clan' : settings.tabVentes ? 'ventes' : settings.tabPaquets ? 'paquets' : 'reglages');
   applyTouchFlag(); applyHideFlags(); makeDraggable(fab);
   if (settings.neverSellRadar) refreshRadar();
