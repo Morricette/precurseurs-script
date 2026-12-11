@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.28
+// @version      0.9.29
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -228,7 +228,7 @@
       stacks = stacks.concat(d.stacks || []);
       after = d.next || null;
       if (!d.stacks || !d.stacks.length) break;
-    } while (after && ++guard < 100);
+    } while (after && ++guard < 400);   // jusqu'à ~19 000 cartes (avant : 4 800)
     mem.collection = stacks; mem.collectionAt = Date.now();
     // copie allégée en session (titre, description, rareté, lectures, compteurs) pour les autres pages
     try { sessionStorage.setItem(COLL_KEY, JSON.stringify({ at: Date.now(), stacks: stacks.map(c => ({ page_id: c.page_id, title: c.title, description: c.description, best_rarity: c.best_rarity, pageviews: c.pageviews, copies: c.copies, on_market: c.on_market, held_copies: c.held_copies, favorite: c.favorite, last_acquired_at: c.last_acquired_at })) })); } catch {}
@@ -739,6 +739,25 @@
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  // Carte à vendre : d'abord la copie gardée de la collection, sinon la 1re page (cartes obtenues récemment),
+  // sinon la fiche de la carte demandée directement au jeu (grosse collection, carte ancienne)
+  async function findOwnedCard(pageId) {
+    if (!pageId) return null;
+    const coll = mem.collection || (await getCollection());
+    let card = coll.find(c => c.page_id === pageId);
+    if (card) return card;
+    try { const d = await getJSON('/api/collection/stacks?sort=recent'); card = (d.stacks || []).find(c => c.page_id === pageId); if (card) { coll.unshift(card); return card; } } catch {}
+    try {
+      const j = await getJSON('/api/collection/cards/' + pageId);
+      if (j && j.card) {
+        const inst = j.instances || [];
+        const best = inst.reduce((b, i) => RARITIES.indexOf(i.rarity) > RARITIES.indexOf(b) ? i.rarity : b, inst[0] ? inst[0].rarity : j.card.rarity);
+        return { ...j.card, best_rarity: best || j.card.rarity, copies: inst.length };
+      }
+    } catch {}
+    return null;
+  }
+
   async function decorateSellForm(form) {
     if (form.dataset.wk) return;
     form.dataset.wk = '1';
@@ -768,8 +787,7 @@
         e = pending.e;   // prix déjà calculé dans la liste : aucune requête
       } else {
         const medians = await getMedians();
-        const coll = mem.collection || (await getCollection());
-        const card = (pageId && coll.find(c => c.page_id === pageId)) || null;
+        const card = await findOwnedCard(pageId);
         if (!card) { note.textContent = 'Carte introuvable dans ta collection.'; return; }
         const cote = await fetchCote(pageId, rarity || card.best_rarity);
         e = estimate({ ...card, rarity: rarity || card.best_rarity }, medians, cote);
