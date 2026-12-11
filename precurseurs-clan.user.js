@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.30
+// @version      0.9.31
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -50,6 +50,7 @@
     chainRarities: { C: false, PC: true, R: true, SR: true, UR: true, L: false },
     chainMinCote: 10,          // ne pas proposer sous X crowns de cote
     fabPos: null,              // position du bouton WK { right, bottom }
+    fillPrice: true,
     fabLock: false,            // bouton verrouillé (ne se déplace plus)
     tabVentes: true,           // onglet « Mes ventes »
     tabPaquets: true,          // onglet « Paquets » (statistiques de drop)
@@ -806,7 +807,7 @@
         if (adding && loadJSON(sessionStorage, REVIEW_KEY, null)) { [...form.querySelectorAll('button')].find(x => x.textContent.trim() === 'Annuler')?.click(); chainAdvance('kept'); return; }
         form.dataset.wk = ''; note.remove(); decorateSellForm(form);
       });
-      // Script du clan : la case du prix n'est jamais remplie toute seule, chacun tape son prix (ou clique « Appliquer »)
+      if ((settings.fillPrice || fromButton) && !input.value) apply();
       if (fromButton) form.querySelector('button[type=submit]')?.focus();
     } catch (err) {
       note.textContent = 'Cote indisponible (' + err.message + ').';
