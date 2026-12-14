@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.10.1
+// @version      0.10.2
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1338,9 +1338,26 @@
       ${ra ? (inReserve.has(c.page_id) ? '<span class="wk-muted">✓ en réserve</span>' : `<button class="wk-mini" data-res="${c.page_id}" title="Ranger dans « ${esc(ra.title)} »">+ Réserve</button>`) : '<span></span>'}
       <a href="/clans/${encodeURIComponent(m.slug)}?onglet=musee&salle=${encodeURIComponent((m.cases.find(x => x.page_id === c.page_id && x.state !== 'posee') || {}).key || '')}">Poser ›</a></div>`;
     const actif = museeQuestActive();
+    // Ce que Merlin sait : qui a quoi en réserve (toujours), file d'attente (pendant la quête)
+    const etat = window.__merlinRelay ? await window.__merlinRelay('/api/musee/etat', {}).catch(() => null) : null;
+    if (!document.body.contains(body)) return;
+    const ok = etat && etat.ok;
+    const albumOpts = '<option value="">n\'importe quel album (pour finir la quête)</option>' + m.albums.map(a => `<option value="${esc(a.title)}">${esc(a.title)}</option>`).join('');
+    const myReserve = mine.filter(c => inReserve.has(c.page_id));
+    const demandes = `<h4>Demandes à Merlin (#musée-merlin)</h4>
+      ${!ok ? `<p class="wk-muted">Merlin ne répond pas${etat && etat.erreur ? ` (${esc(etat.erreur)})` : ''} : les demandes reviendront quand il sera joignable.</p>` : !etat.lie ? '<p class="wk-muted">Ton pseudo n\'est pas lié à Discord : tape <b>/lier</b> dans Discord pour faire des demandes.</p>' : `
+      ${actif ? `<p><button class="wk-btn${etat.inscrit ? ' line' : ''}" id="wk-mu-file">${etat.inscrit ? 'Me retirer de la file d\'attente' : '🙋 Je veux faire la quête'}</button></p>` : ''}
+      <p>🔎 Je cherche une carte : <select id="wk-mu-alb" style="background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:6px;padding:3px;max-width:190px">${albumOpts}</select> <button class="wk-mini" id="wk-mu-cherche">Demander</button></p>
+      ${myReserve.length ? `<p>🎁 J'ai une carte à donner : <select id="wk-mu-don" style="background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:6px;padding:3px;max-width:190px">${myReserve.map(c => `<option value="${c.page_id}">${esc(c.title)}</option>`).join('')}</select> <button class="wk-mini" id="wk-mu-donner">Annoncer</button></p>` : '<p class="wk-muted">🎁 Pour annoncer une carte à donner, range-la d\'abord dans ta réserve (« + Réserve »).</p>'}
+      <p class="wk-muted" id="wk-mu-msg"></p>`}
+      ${ok && actif ? `<h4>🙋 File d'attente (${etat.file.length})</h4>${etat.file.map((f, i) => `<div class="wk-row" style="grid-template-columns:auto 1fr"><span class="n">${i + 1}.</span><span class="t">${esc(f.nom)}${f.moi ? ' <span class="wk-muted">(toi)</span>' : ''}</span></div>`).join('') || '<p class="wk-muted">Personne.</p>'}` : ''}`;
+    const quiAQuoi = !ok ? '' : `<h4>🎁 Qui a quoi en réserve pour le musée</h4>
+      ${etat.reserves.map(r => `<div class="wk-row" style="grid-template-columns:1fr auto"><div><span class="t">${esc(r.pseudo)}</span><div class="d">${r.cartes.map(c => `${esc(c.title)} <span class="wk-muted">(${(c.albums || []).map(esc).join(', ')})</span>`).join(' · ')}</div></div><span class="n">${r.cartes.length}</span></div>`).join('') || '<p class="wk-muted">Personne n\'a encore de carte en réserve (ou n\'a la version 0.10 du script).</p>'}`;
     body.innerHTML = (actif ? `<div class="wk-stats"><div><b>${s.miennes != null ? `${s.miennes}/${s.plafond}` : '?'}</b>tes cartes posées cette semaine</div><div><b>${s.cases != null ? s.cases : '?'}</b>cases remplies par le clan</div><div><b>${s.points != null ? fmt(s.points) : '?'}</b>points au Championnat</div></div>
       ${done ? '<p class="wk-muted">✅ Ta quête du musée est faite pour cette semaine.</p>' : ''}` : '<p class="wk-muted">Pas de quête du musée en ce moment.</p>') + `
       ${ra ? `<p class="wk-muted">Album de réserve : <b>${esc(ra.title)}</b> (${inReserve.size} carte(s)).</p>` : reserveHelp()}
+      ${demandes}
+      ${quiAQuoi}
       <h4>Tes cartes qui manquent au musée (${mine.length})</h4>
       ${coll ? (mine.map(row).join('') || '<p class="wk-muted">Aucune pour l\'instant.</p>') : '<p class="wk-muted">Collection indisponible.</p>'}
       ${actif ? `<h4>Posées cette semaine (${week.reduce((n, [, l]) => n + l.length, 0)})</h4>
@@ -1354,6 +1371,28 @@
       b.disabled = true; b.textContent = '…';
       try { await addToAlbum(ra.id, [Number(b.dataset.res)]); b.replaceWith(Object.assign(document.createElement('span'), { className: 'wk-muted', textContent: '✓ en réserve' })); relayMusee().catch(() => {}); }
       catch (e) { b.textContent = '⚠ ' + e.message; }
+    });
+    // Demandes envoyées à Merlin, qui les publie dans #musée-merlin
+    const say = t => { const el = body.querySelector('#wk-mu-msg'); if (el) el.textContent = t; };
+    const act = async (btn, data, okMsg) => {
+      btn.disabled = true;
+      const r = await window.__merlinRelay('/api/musee/action', data).catch(() => null);
+      btn.disabled = false;
+      say(r && r.ok ? okMsg(r) : '⚠ ' + ((r && r.erreur) || 'Merlin ne répond pas'));
+      return r;
+    };
+    body.querySelector('#wk-mu-file')?.addEventListener('click', async e => {
+      const r = await act(e.target, { action: 'file' }, r => r.inscrit ? `Tu es dans la file d'attente, position ${r.position}.` : 'Tu es retiré(e) de la file d\'attente.');
+      if (r && r.ok) setTimeout(() => document.body.contains(body) && openPanel('musee'), 1200);
+    });
+    body.querySelector('#wk-mu-cherche')?.addEventListener('click', e => {
+      const album = body.querySelector('#wk-mu-alb').value;
+      act(e.target, { action: 'cherche', album }, () => `Demande publiée dans #musée-merlin : ${album ? `une carte de « ${album} »` : 'n\'importe quelle carte pour la quête'}.`);
+    });
+    body.querySelector('#wk-mu-donner')?.addEventListener('click', e => {
+      const id = Number(body.querySelector('#wk-mu-don').value);
+      const c = myReserve.find(x => x.page_id === id);
+      act(e.target, { action: 'don', carte: c ? c.title : '', album: c ? (need.get(id) || []).join(', ') : '' }, () => `Annonce publiée dans #musée-merlin : ${c ? c.title : ''}.`);
     });
     relayMusee().catch(() => {});
   }
