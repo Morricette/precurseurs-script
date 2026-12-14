@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.9.31
-// @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar). Aucune vente ni enchère automatique : le clic final reste le tien.
+// @version      0.10.0
+// @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
 // @run-at       document-idle
@@ -55,6 +55,10 @@
     tabVentes: true,           // onglet « Mes ventes »
     tabPaquets: true,          // onglet « Paquets » (statistiques de drop)
     packPeriod: 'tout',
+    modMusee: true,            // onglet « Musée » : quête de la semaine, tes cartes pour le musée, relais vers Merlin
+    museeKeyword: 'Musée',     // mot-clé du titre de ton album de réserve (« Musée du clan », « Mon musée »…)
+    museePopup: false,         // encadré « Pour le musée » à l'ouverture d'un paquet (décoché par défaut)
+    modRanger: true,           // onglet « Ranger » : raccourci pour mettre tes cartes récentes dans un de tes albums
   };
   const RARITIES = ['C', 'PC', 'R', 'SR', 'UR', 'L'];
   const RARITY_LABEL = { C: 'Commune', PC: 'Peu commune', R: 'Rare', SR: 'Super rare', UR: 'Ultra rare', L: 'Légendaire' };
@@ -169,6 +173,7 @@
     };
     walk(json, 0);
     if (!cards.length) return;
+    try { window.__wkLastPack = { at: Date.now(), cards: cards.filter(c => c.page_id).map(c => ({ page_id: Number(c.page_id), title: c.title, rarity: c.rarity })) }; } catch {}
     const log = packLog();
     log.push({ t: Date.now(), r: cards.map(c => c.rarity).join(','), s: cards.filter(c => c.shiny).length, u: cards.filter(c => c.ultime).length });
     while (log.length > 30000) log.shift();
@@ -696,6 +701,7 @@
     if (a.owned) flags.push('déjà possédée');
     if (a.is_mine) flags.push('ta vente');
     if (albumNames.length) flags.push(`manque à « ${albumNames[0]} »${albumNames.length > 1 ? ` +${albumNames.length - 1}` : ''}`);
+    if (settings.modMusee && museeNeeded().has(a.page_id)) { flags.push('🏛️ manque au musée'); if (tone === 'neutral') tone = 'album'; }
     if (minsLeft >= 0 && minsLeft <= 10 && !a.bid_count) flags.push(`finit dans ${minsLeft} min`);
     if (albumNames.length && tone === 'neutral') tone = 'album';
     b.dataset.tone = tone;
@@ -823,6 +829,8 @@
     if (settings.tabVentes) tabs.push(['ventes', 'Mes ventes']);
     if (settings.modRelist) tabs.push(['invendues', 'Invendues']);
     if (settings.tabPaquets) tabs.push(['paquets', 'Paquets']);
+    if (settings.modMusee) tabs.push(['musee', 'Musée']);
+    if (settings.modRanger) tabs.push(['ranger', 'Ranger']);
     tabs.push(['reglages', 'Réglages']);
     if (window.__merlinClan && window.__merlinClan.ok()) tabs.unshift(['clan', 'Clan']);
     if (!panel) {
@@ -839,7 +847,7 @@
     header.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === activeTab));
     const body = panel.querySelector('.wk-body');
     body.innerHTML = '<p class="wk-muted">Chargement…</p>';
-    ({ ventes: renderVentes, invendues: renderUnsold, paquets: renderPackStats, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+    ({ ventes: renderVentes, invendues: renderUnsold, paquets: renderPackStats, musee: renderMusee, ranger: renderRanger, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
   }
 
   async function renderPackStats(body) {
@@ -1074,6 +1082,10 @@
       <h4>Onglets</h4>
       <label class="chk"><input type="checkbox" id="wk-tab-ventes" ${settings.tabVentes ? 'checked' : ''}> Onglet <b>Mes ventes</b> (ventes en cours, offres, celles qui finissent dans l'heure)</label>
       <label class="chk"><input type="checkbox" id="wk-tab-paquets" ${settings.tabPaquets ? 'checked' : ''}> Onglet <b>Paquets</b> (statistiques de drop de cet appareil)</label>
+      <label class="chk"><input type="checkbox" id="wk-musee" ${settings.modMusee ? 'checked' : ''}> Onglet <b>Musée</b> (quête de la semaine, tes cartes qui manquent au musée, réserve, envoi à Merlin)</label>
+      <label class="chk" style="margin-left:24px"><input type="checkbox" id="wk-musee-pop" ${settings.museePopup ? 'checked' : ''}> … et encadré « Pour le musée » à l'ouverture d'un paquet</label>
+      <label style="margin-left:24px">Mot-clé de ton album de réserve : <input type="text" id="wk-musee-kw" value="${esc(settings.museeKeyword || 'Musée')}" style="width:120px;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:4px"> <span class="wk-muted">(il suffit qu'il soit dans le titre)</span></label>
+      <label class="chk"><input type="checkbox" id="wk-ranger" ${settings.modRanger ? 'checked' : ''}> Onglet <b>Ranger</b> (raccourci : mettre tes cartes récentes dans un de tes albums)</label>
       <h4>Bouton</h4>
       <label class="chk"><input type="checkbox" id="wk-lock" ${settings.fabLock ? 'checked' : ''}> Verrouiller le bouton à sa place (on ne peut plus le déplacer)</label>
       <p><button class="wk-mini" type="button" id="wk-fab-reset">Remettre le bouton en bas à droite</button> <span class="wk-muted">Il reste toujours visible, même si tu redimensionnes la fenêtre.</span></p>
@@ -1085,13 +1097,15 @@
       <p><button class="wk-btn" id="wk-save">Enregistrer</button> <button class="wk-btn line" id="wk-clear">Vider le cache des cotes</button></p>
       <p class="wk-muted">${Object.keys(cotes).length} cote(s) en cache. Le script ne vend et n'enchérit jamais à ta place.</p></div>`;
     // Onglets : enregistrés dès qu'on coche
-    const tabSave = () => { settings.tabVentes = body.querySelector('#wk-tab-ventes').checked; settings.tabPaquets = body.querySelector('#wk-tab-paquets').checked; saveJSON(localStorage, STORE_KEY, settings); openPanel('reglages'); };
-    body.querySelector('#wk-tab-ventes').onchange = tabSave; body.querySelector('#wk-tab-paquets').onchange = tabSave;
+    const tabSave = () => { const q = id => body.querySelector('#' + id).checked; settings.tabVentes = q('wk-tab-ventes'); settings.tabPaquets = q('wk-tab-paquets'); settings.modMusee = q('wk-musee'); settings.museePopup = q('wk-musee-pop') && settings.modMusee; settings.modRanger = q('wk-ranger'); saveJSON(localStorage, STORE_KEY, settings); if (!settings.museePopup) renderMuseeBox(); openPanel('reglages'); };
+    ['wk-tab-ventes', 'wk-tab-paquets', 'wk-musee', 'wk-musee-pop', 'wk-ranger'].forEach(id => body.querySelector('#' + id).onchange = tabSave);
     body.querySelector('#wk-save').onclick = () => {
       const chk = id => body.querySelector('#' + id).checked;
       settings.tabVentes = chk('wk-tab-ventes'); settings.tabPaquets = chk('wk-tab-paquets');
       settings.fabLock = chk('wk-lock'); settings.badges = chk('wk-badges'); settings.modPacks = chk('wk-packs') && settings.badges;
       settings.neverSellKeywords = body.querySelector('#wk-never').value; settings.neverSellRadar = chk('wk-radar');
+      settings.modMusee = chk('wk-musee'); settings.museePopup = chk('wk-musee-pop') && settings.modMusee; settings.modRanger = chk('wk-ranger');
+      settings.museeKeyword = body.querySelector('#wk-musee-kw').value.trim() || 'Musée';
       Object.assign(settings, CLAN_OFF);
       saveJSON(localStorage, STORE_KEY, settings);
       applyTouchFlag(); applyHideFlags();
@@ -1193,6 +1207,198 @@
     document.documentElement.toggleAttribute('data-wk-touch', touch);
   }
 
+  // ───────────────────────── Musée du clan ─────────────────────────
+  // Lecture seule du musée (le jeu donne, case par case : la carte, vide/posée, qui l'a posée et quand).
+  // Le script ne pose jamais de carte au musée : il te montre lesquelles tu as, et range en réserve sur ton clic.
+  const MUSEE_KEY = 'precurseurs.musee.v1';
+  const esc = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  let musee = loadJSON(localStorage, MUSEE_KEY, null);   // { at, slug, semaine, albums: [{ key, title, slots, filled }], cases: [{ page_id, title, rarity, album, key, state, by, at }] }
+  let museeLoading = null;
+  async function clanSlug() {
+    const me = await getJSON('/api/me/clan');
+    return me && me.clan && me.clan.slug;
+  }
+  async function loadMusee(force = false, onProgress) {
+    if (!force && musee && Date.now() - musee.at < 30 * 60e3) return musee;
+    if (museeLoading) return museeLoading;
+    museeLoading = (async () => {
+      const slug = await clanSlug();
+      if (!slug) throw new Error('pas de clan');
+      const root = await getJSON(`/api/clans/${encodeURIComponent(slug)}/musee`);
+      const albums = (root.albums || []).map(a => ({ key: a.key, title: a.title, slots: a.slots, filled: a.filled, posees: a.posees || 0 }));
+      const cases = [];
+      for (let i = 0; i < albums.length; i++) {
+        const a = albums[i];
+        try {
+          const d = await getJSON(`/api/clans/${encodeURIComponent(slug)}/musee/${encodeURIComponent(a.key)}`);
+          for (const c of d.cases || []) cases.push({ page_id: c.page_id, title: c.title, rarity: c.rarity, album: a.title, key: a.key, state: c.state, by: c.by || null, at: c.at || null });
+        } catch {}
+        onProgress && onProgress(i + 1, albums.length);
+        if (i + 1 < albums.length) await sleep(settings.delayMs);
+      }
+      musee = { at: Date.now(), slug, semaine: root.semaine || null, albums, cases };
+      saveJSON(localStorage, MUSEE_KEY, musee);
+      museeNeededCache = null;
+      return musee;
+    })().finally(() => { museeLoading = null; });
+    return museeLoading;
+  }
+  // Cases encore vides : page_id → [albums]
+  let museeNeededCache = null;
+  function museeNeeded() {
+    if (museeNeededCache) return museeNeededCache;
+    const m = new Map();
+    for (const c of (musee && musee.cases) || []) if (c.state !== 'posee') { if (!m.has(c.page_id)) m.set(c.page_id, []); m.get(c.page_id).push(c.album); }
+    return (museeNeededCache = m);
+  }
+  // Début de la semaine du Championnat (lundi 0 h)
+  function weekStart() { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
+  function poseesThisWeek() {
+    const since = weekStart(), by = new Map();
+    for (const c of (musee && musee.cases) || []) {
+      if (c.state !== 'posee' || !c.by || !c.at || new Date(c.at).getTime() < since) continue;
+      if (!by.has(c.by)) by.set(c.by, []);
+      by.get(c.by).push(c);
+    }
+    return by;
+  }
+
+  // Albums perso (les tiens) : même façon de ranger que ton script perso (POST /api/albums/{id}/cards)
+  const MYALB_KEY = 'precurseurs.myAlbums.v1';
+  let myAlbums = loadJSON(localStorage, MYALB_KEY, null);   // { at, list: [{ id, title }] }
+  async function loadMyAlbums(force = false) {
+    if (!force && myAlbums && Date.now() - myAlbums.at < 6 * 3600e3) return myAlbums;
+    const d = await getJSON('/api/albums');
+    myAlbums = { at: Date.now(), list: (d.albums || []).map(a => ({ id: a.id, title: a.title })) };
+    saveJSON(localStorage, MYALB_KEY, myAlbums);
+    return myAlbums;
+  }
+  const reserveAlbum = () => {
+    const kw = norm(settings.museeKeyword || 'Musée').trim();
+    return kw && myAlbums ? myAlbums.list.find(a => norm(a.title).includes(kw)) : null;
+  };
+  const RESERVE_KEY = 'precurseurs.reserve.v1';
+  let reserve = loadJSON(localStorage, RESERVE_KEY, null);   // { at, albumId, ids: [page_id] }
+  async function loadReserve(force = false) {
+    await loadMyAlbums(force);
+    const a = reserveAlbum();
+    if (!a) { reserve = null; return null; }
+    if (!force && reserve && reserve.albumId === a.id && Date.now() - reserve.at < 30 * 60e3) return reserve;
+    let ids = [];
+    try { ids = ((await getJSON('/api/albums/' + a.id)).slots || []).map(x => x.page_id); } catch {}
+    reserve = { at: Date.now(), albumId: a.id, ids };
+    saveJSON(localStorage, RESERVE_KEY, reserve);
+    return reserve;
+  }
+  async function addToAlbum(albumId, pageIds) {
+    const r = await _fetch.call(window, `/api/albums/${albumId}/cards`, { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'X-Wikingdom-CSRF': '1' }, body: JSON.stringify({ page_ids: pageIds }) });
+    if (!r.ok) throw new Error('ajout refusé (' + r.status + ')');
+    if (reserve && reserve.albumId === albumId) { for (const id of pageIds) if (!reserve.ids.includes(id)) reserve.ids.push(id); saveJSON(localStorage, RESERVE_KEY, reserve); }
+  }
+  const reserveHelp = () => `<div class="wk-note"><b>Pas encore d'album de réserve.</b> Pour mettre de côté les cartes du musée (et ne jamais les vendre par erreur) :<br>
+    1. Va dans <b>Collection → Albums</b> et crée un nouvel album.<br>
+    2. Mets le mot <b>« ${esc(settings.museeKeyword || 'Musée')} »</b> dans son titre (par exemple « ${esc(settings.museeKeyword || 'Musée')} du clan » ou « Mon ${esc(norm(settings.museeKeyword || 'Musée'))} ») : le reste du titre est libre.<br>
+    3. Reviens ici et clique « Actualiser » : le script le retrouve tout seul, et les boutons « + Réserve » apparaissent.<br>
+    <span class="wk-muted">Le mot-clé se change dans Réglages.</span></div>`;
+
+  // Ce que le script envoie à Merlin (si le relais est en place) : ta semaine, qui a posé quoi, et ta réserve
+  async function relayMusee() {
+    if (!settings.modMusee || !window.__merlinRelay || !musee) return;
+    const r = reserve ? reserve.ids : [];
+    const need = museeNeeded();
+    const poses = []; for (const [by, list] of poseesThisWeek()) for (const c of list) poses.push({ by, page_id: c.page_id, title: c.title, album: c.album, at: c.at });
+    const sig = JSON.stringify([musee.semaine, poses.length, r.length]);
+    const last = loadJSON(localStorage, 'precurseurs.museeRelay.v1', {});
+    if (last.sig === sig && Date.now() - (last.at || 0) < 30 * 60e3) return;
+    const res = await window.__merlinRelay('/api/musee', {
+      semaine: musee.semaine ? { miennes: musee.semaine.miennes, plafond: musee.semaine.plafond } : null,
+      poses,
+      reserve: r.filter(id => need.has(id)).map(id => { const c = musee.cases.find(x => x.page_id === id); return { page_id: id, title: c ? c.title : '', albums: need.get(id) }; }),
+    });
+    if (res && res.ok) saveJSON(localStorage, 'precurseurs.museeRelay.v1', { sig, at: Date.now() });
+  }
+
+  async function renderMusee(body) {
+    if (!musee) body.innerHTML = '<p class="wk-muted">Lecture du musée du clan au rythme réglé…</p>';
+    const m = await loadMusee(false, (i, n) => { const el = body.querySelector('#wk-mu-prog'); if (el) el.textContent = `${i}/${n}`; else body.innerHTML = `<p class="wk-muted">Lecture du musée du clan : <span id="wk-mu-prog">${i}/${n}</span> albums…</p>`; });
+    await loadReserve().catch(() => null);
+    const coll = mem.collection || await getCollection().catch(() => null);
+    if (!document.body.contains(body)) return;
+    const need = museeNeeded();
+    const ra = reserveAlbum();
+    const inReserve = new Set(reserve && ra && reserve.albumId === ra.id ? reserve.ids : []);
+    const mine = (coll || []).filter(c => need.has(c.page_id));
+    const s = m.semaine || {};
+    const done = s.miennes != null && s.plafond != null && s.miennes >= s.plafond;
+    const week = [...poseesThisWeek()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'fr'));
+    const row = c => `<div class="wk-row" style="grid-template-columns:1fr auto auto"><div><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span><span class="t">${esc(c.title)}</span><div class="d">manque à : ${need.get(c.page_id).map(esc).join(', ')}</div></div>
+      ${ra ? (inReserve.has(c.page_id) ? '<span class="wk-muted">✓ en réserve</span>' : `<button class="wk-mini" data-res="${c.page_id}" title="Ranger dans « ${esc(ra.title)} »">+ Réserve</button>`) : '<span></span>'}
+      <a href="/clans/${encodeURIComponent(m.slug)}?onglet=musee&salle=${encodeURIComponent((m.cases.find(x => x.page_id === c.page_id && x.state !== 'posee') || {}).key || '')}">Poser ›</a></div>`;
+    body.innerHTML = `<div class="wk-stats"><div><b>${s.miennes != null ? `${s.miennes}/${s.plafond}` : '?'}</b>tes cartes posées cette semaine</div><div><b>${s.cases != null ? s.cases : '?'}</b>cases remplies par le clan</div><div><b>${s.points != null ? fmt(s.points) : '?'}</b>points au Championnat</div></div>
+      ${done ? '<p class="wk-muted">✅ Ta quête du musée est faite pour cette semaine.</p>' : ''}
+      ${ra ? `<p class="wk-muted">Album de réserve : <b>${esc(ra.title)}</b> (${inReserve.size} carte(s)).</p>` : reserveHelp()}
+      <h4>Tes cartes qui manquent au musée (${mine.length})</h4>
+      ${coll ? (mine.map(row).join('') || '<p class="wk-muted">Aucune pour l\'instant.</p>') : '<p class="wk-muted">Collection indisponible.</p>'}
+      <h4>Posées cette semaine (${week.reduce((n, [, l]) => n + l.length, 0)})</h4>
+      ${week.map(([by, l]) => `<div class="wk-row" style="grid-template-columns:1fr auto"><div><span class="t">${esc(by)}</span><div class="d">${l.map(c => `${esc(c.title)} <span class="wk-muted">(${esc(c.album)})</span>`).join(' · ')}</div></div><span class="n">${l.length}</span></div>`).join('') || '<p class="wk-muted">Personne pour l\'instant.</p>'}
+      <p class="wk-muted">Le script ne pose jamais de carte au musée à ta place : « Poser › » ouvre la bonne salle, c'est toi qui cliques.</p>`;
+    const bar = document.createElement('p'); bar.className = 'wk-muted wk-refresh';
+    bar.innerHTML = `Musée lu ${sinceStr(m.at)} <button class="wk-mini" type="button">Actualiser</button>`;
+    bar.querySelector('button').onclick = async () => { body.innerHTML = '<p class="wk-muted">Lecture du musée du clan…</p>'; await loadMusee(true).catch(() => {}); await loadReserve(true).catch(() => {}); if (document.body.contains(body)) openPanel('musee'); };
+    body.prepend(bar);
+    body.querySelectorAll('[data-res]').forEach(b => b.onclick = async () => {
+      b.disabled = true; b.textContent = '…';
+      try { await addToAlbum(ra.id, [Number(b.dataset.res)]); b.replaceWith(Object.assign(document.createElement('span'), { className: 'wk-muted', textContent: '✓ en réserve' })); relayMusee().catch(() => {}); }
+      catch (e) { b.textContent = '⚠ ' + e.message; }
+    });
+    relayMusee().catch(() => {});
+  }
+
+  // Onglet « Ranger » : tes cartes les plus récentes, et un album au choix pour chacune (un clic = une carte rangée)
+  async function renderRanger(body) {
+    body.innerHTML = '<p class="wk-muted">Lecture de tes cartes récentes et de tes albums…</p>';
+    const [albs, recent] = await Promise.all([loadMyAlbums(), getJSON('/api/collection/stacks?sort=recent').then(d => d.stacks || [])]);
+    if (settings.modMusee) await loadReserve().catch(() => null);
+    if (!document.body.contains(body)) return;
+    const need = settings.modMusee ? museeNeeded() : new Map();
+    const ra = settings.modMusee ? reserveAlbum() : null;
+    const pack = window.__wkLastPack && Date.now() - window.__wkLastPack.at < 30 * 60e3 ? new Set(window.__wkLastPack.cards.map(c => c.page_id)) : new Set();
+    const list = recent.slice(0, 40).sort((a, b) => (pack.has(b.page_id) - pack.has(a.page_id)));
+    const opts = albs.list.slice().sort((a, b) => (ra && b.id === ra.id) - (ra && a.id === ra.id) || a.title.localeCompare(b.title, 'fr')).map(a => `<option value="${a.id}">${esc(a.title)}</option>`).join('');
+    body.innerHTML = `<p class="wk-muted">Tes ${list.length} dernières cartes${pack.size ? ' (celles du dernier paquet en premier)' : ''}. Choisis un album, puis « Ranger ». Rien n'est rangé sans ton clic.</p>
+      ${albs.list.length ? list.map(c => `<div class="wk-row" style="grid-template-columns:1fr auto auto"><div><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span><span class="t">${esc(c.title)}</span>${pack.has(c.page_id) ? ' <span class="wk-muted">· paquet</span>' : ''}${need.has(c.page_id) ? `<div class="d">🏛️ manque au musée : ${need.get(c.page_id).map(esc).join(', ')}</div>` : ''}</div>
+        <select data-sel="${c.page_id}" style="background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:6px;padding:3px;max-width:170px">${need.has(c.page_id) && ra ? opts.replace(`value="${ra.id}"`, `value="${ra.id}" selected`) : opts}</select>
+        <button class="wk-mini" data-rg="${c.page_id}">Ranger</button></div>`).join('') : '<p class="wk-muted">Tu n\'as pas encore d\'album perso.</p>'}
+      <p><button class="wk-mini" id="wk-rg-re">Relire mes albums</button></p>`;
+    body.querySelectorAll('[data-rg]').forEach(b => b.onclick = async () => {
+      const id = Number(b.dataset.rg), alb = Number(body.querySelector(`[data-sel="${id}"]`).value);
+      b.disabled = true; b.textContent = '…';
+      try { await addToAlbum(alb, [id]); b.textContent = '✓ rangée'; } catch (e) { b.textContent = '⚠ ' + e.message; b.disabled = false; }
+    });
+    body.querySelector('#wk-rg-re').onclick = async () => { await loadMyAlbums(true).catch(() => {}); openPanel('ranger'); };
+  }
+
+  // Encadré « Pour le musée » à l'ouverture d'un paquet (option, décochée par défaut)
+  let museeBoxSig = '';
+  async function renderMuseeBox() {
+    let box = document.querySelector('.wk-musee-box');
+    const lp = window.__wkLastPack;
+    if (!settings.modMusee || !settings.museePopup || !location.pathname.startsWith('/paquets') || !lp || Date.now() - lp.at > 10 * 60e3) { if (box) box.remove(); museeBoxSig = ''; return; }
+    if (!musee) { loadMusee().catch(() => {}); return; }
+    const need = museeNeeded();
+    const hits = lp.cards.filter((c, i, a) => need.has(c.page_id) && a.findIndex(x => x.page_id === c.page_id) === i);
+    const sig = lp.at + ':' + hits.map(c => c.page_id).join(',');
+    if (!hits.length) { if (box) box.remove(); museeBoxSig = ''; return; }
+    if (box && sig === museeBoxSig) return;
+    museeBoxSig = sig;
+    if (!myAlbums || !reserve) await loadReserve().catch(() => null);
+    const ra = reserveAlbum();
+    if (!box) { box = document.createElement('div'); box.className = 'wk-musee-box wk-note'; box.style.cssText = 'position:fixed;right:18px;top:90px;z-index:9998;max-width:320px;box-shadow:0 6px 20px #000a;background:#0f2140'; document.body.appendChild(box); }
+    box.innerHTML = `<b>🏛️ Pour le musée du clan</b> <button class="wk-mini" data-x style="float:right">✕</button>` + hits.map(c => `<div style="margin-top:6px">${esc(c.title)} <span class="wk-muted">→ ${need.get(c.page_id).map(esc).join(', ')}</span><br>${ra ? (reserve && reserve.ids.includes(c.page_id) ? '<span class="wk-muted">✓ en réserve</span>' : `<button data-res="${c.page_id}">+ ${esc(ra.title)}</button>`) : '<span class="wk-muted">Crée ton album de réserve (voir l\'onglet Musée).</span>'}</div>`).join('');
+    box.querySelector('[data-x]').onclick = () => box.remove();
+    box.querySelectorAll('[data-res]').forEach(b => b.onclick = async () => { b.disabled = true; b.textContent = '…'; try { await addToAlbum(ra.id, [Number(b.dataset.res)]); b.textContent = '✓ en réserve'; } catch (e) { b.textContent = '⚠ ' + e.message; } });
+  }
+
   // ───────────────────────── Amorçage ─────────────────────────
   const fab = document.createElement('button');
   fab.className = 'wk-fab'; fab.title = 'Les Précurseurs : réglages';
@@ -1238,7 +1444,9 @@
   }).observe(document.body, { childList: true, subtree: true });
   tick();
   // À l'ouverture d'un paquet, les cartes se retournent sans forcément ajouter d'éléments : on repasse régulièrement
-  setInterval(() => { if (location.pathname.startsWith('/paquets')) decoratePackCards(); }, 1500);
+  setInterval(() => { if (location.pathname.startsWith('/paquets')) { decoratePackCards(); renderMuseeBox().catch(() => {}); } }, 1500);
+  // Musée : lu au plus toutes les 30 min, seulement là où il sert (marché, paquets, page du clan), puis envoyé à Merlin
+  if (settings.modMusee && /^\/(marche|paquets|clans)/.test(location.pathname)) setTimeout(() => loadMusee().then(() => loadReserve()).then(relayMusee).catch(() => {}), 6000);
 })();
 
 // ═════════════════════ Relais des quêtes vers le bot Discord des Précurseurs ═════════════════════
@@ -1307,6 +1515,13 @@
   }
   checkStaff();
   window.__merlinClan = { ok: () => !!staffState.ok, render: b => renderClan(b) };   // pont vers le panneau (autre module)
+  // Pont pour le musée (autre module) : envoie à Merlin avec la clé du clan et ton pseudo
+  window.__merlinRelay = async (path, data) => {
+    if (CLE_DU_CLAN === 'A_REMPLIR') return null;
+    const pseudo = load().pseudo || await autoPseudo();
+    if (!pseudo) return null;
+    return post(BOT_URL.replace(/\/$/, '') + path, { cle: CLE_DU_CLAN, pseudo, ...data });
+  };
 
   // Vue choisie : un jour précis (sélecteur de date) + mode « Jour » ou total « Semaine » / « Mois » autour de ce jour
   const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
