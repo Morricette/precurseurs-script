@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.10.0
+// @version      0.10.1
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1302,16 +1302,19 @@
     <span class="wk-muted">Le mot-clé se change dans Réglages.</span></div>`;
 
   // Ce que le script envoie à Merlin (si le relais est en place) : ta semaine, qui a posé quoi, et ta réserve
+  // La quête du musée est active quand le jeu donne un plafond de cartes pour la semaine (3 aujourd'hui)
+  const museeQuestActive = () => !!(musee && musee.semaine && Number(musee.semaine.plafond) > 0);
   async function relayMusee() {
     if (!settings.modMusee || !window.__merlinRelay || !musee) return;
     const r = reserve ? reserve.ids : [];
     const need = museeNeeded();
-    const poses = []; for (const [by, list] of poseesThisWeek()) for (const c of list) poses.push({ by, page_id: c.page_id, title: c.title, album: c.album, at: c.at });
-    const sig = JSON.stringify([musee.semaine, poses.length, r.length]);
+    const actif = museeQuestActive();
+    const poses = []; if (actif) for (const [by, list] of poseesThisWeek()) for (const c of list) poses.push({ by, page_id: c.page_id, title: c.title, album: c.album, at: c.at });
+    const sig = JSON.stringify([actif && musee.semaine, poses.length, r.length]);
     const last = loadJSON(localStorage, 'precurseurs.museeRelay.v1', {});
     if (last.sig === sig && Date.now() - (last.at || 0) < 30 * 60e3) return;
     const res = await window.__merlinRelay('/api/musee', {
-      semaine: musee.semaine ? { miennes: musee.semaine.miennes, plafond: musee.semaine.plafond } : null,
+      semaine: actif ? { miennes: musee.semaine.miennes, plafond: musee.semaine.plafond } : null,   // pas de quête active : aucun rapport
       poses,
       reserve: r.filter(id => need.has(id)).map(id => { const c = musee.cases.find(x => x.page_id === id); return { page_id: id, title: c ? c.title : '', albums: need.get(id) }; }),
     });
@@ -1334,13 +1337,14 @@
     const row = c => `<div class="wk-row" style="grid-template-columns:1fr auto auto"><div><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span><span class="t">${esc(c.title)}</span><div class="d">manque à : ${need.get(c.page_id).map(esc).join(', ')}</div></div>
       ${ra ? (inReserve.has(c.page_id) ? '<span class="wk-muted">✓ en réserve</span>' : `<button class="wk-mini" data-res="${c.page_id}" title="Ranger dans « ${esc(ra.title)} »">+ Réserve</button>`) : '<span></span>'}
       <a href="/clans/${encodeURIComponent(m.slug)}?onglet=musee&salle=${encodeURIComponent((m.cases.find(x => x.page_id === c.page_id && x.state !== 'posee') || {}).key || '')}">Poser ›</a></div>`;
-    body.innerHTML = `<div class="wk-stats"><div><b>${s.miennes != null ? `${s.miennes}/${s.plafond}` : '?'}</b>tes cartes posées cette semaine</div><div><b>${s.cases != null ? s.cases : '?'}</b>cases remplies par le clan</div><div><b>${s.points != null ? fmt(s.points) : '?'}</b>points au Championnat</div></div>
-      ${done ? '<p class="wk-muted">✅ Ta quête du musée est faite pour cette semaine.</p>' : ''}
+    const actif = museeQuestActive();
+    body.innerHTML = (actif ? `<div class="wk-stats"><div><b>${s.miennes != null ? `${s.miennes}/${s.plafond}` : '?'}</b>tes cartes posées cette semaine</div><div><b>${s.cases != null ? s.cases : '?'}</b>cases remplies par le clan</div><div><b>${s.points != null ? fmt(s.points) : '?'}</b>points au Championnat</div></div>
+      ${done ? '<p class="wk-muted">✅ Ta quête du musée est faite pour cette semaine.</p>' : ''}` : '<p class="wk-muted">Pas de quête du musée en ce moment.</p>') + `
       ${ra ? `<p class="wk-muted">Album de réserve : <b>${esc(ra.title)}</b> (${inReserve.size} carte(s)).</p>` : reserveHelp()}
       <h4>Tes cartes qui manquent au musée (${mine.length})</h4>
       ${coll ? (mine.map(row).join('') || '<p class="wk-muted">Aucune pour l\'instant.</p>') : '<p class="wk-muted">Collection indisponible.</p>'}
-      <h4>Posées cette semaine (${week.reduce((n, [, l]) => n + l.length, 0)})</h4>
-      ${week.map(([by, l]) => `<div class="wk-row" style="grid-template-columns:1fr auto"><div><span class="t">${esc(by)}</span><div class="d">${l.map(c => `${esc(c.title)} <span class="wk-muted">(${esc(c.album)})</span>`).join(' · ')}</div></div><span class="n">${l.length}</span></div>`).join('') || '<p class="wk-muted">Personne pour l\'instant.</p>'}
+      ${actif ? `<h4>Posées cette semaine (${week.reduce((n, [, l]) => n + l.length, 0)})</h4>
+      ${week.map(([by, l]) => `<div class="wk-row" style="grid-template-columns:1fr auto"><div><span class="t">${esc(by)}</span><div class="d">${l.map(c => `${esc(c.title)} <span class="wk-muted">(${esc(c.album)})</span>`).join(' · ')}</div></div><span class="n">${l.length}</span></div>`).join('') || '<p class="wk-muted">Personne pour l\'instant.</p>'}` : ''}
       <p class="wk-muted">Le script ne pose jamais de carte au musée à ta place : « Poser › » ouvre la bonne salle, c'est toi qui cliques.</p>`;
     const bar = document.createElement('p'); bar.className = 'wk-muted wk-refresh';
     bar.innerHTML = `Musée lu ${sinceStr(m.at)} <button class="wk-mini" type="button">Actualiser</button>`;
