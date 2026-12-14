@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.10.2
+// @version      0.11.0
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -58,7 +58,7 @@
     modMusee: true,            // onglet « Musée » : quête de la semaine, tes cartes pour le musée, relais vers Merlin
     museeKeyword: 'Musée',     // mot-clé du titre de ton album de réserve (« Musée du clan », « Mon musée »…)
     museePopup: false,         // encadré « Pour le musée » à l'ouverture d'un paquet (décoché par défaut)
-    modRanger: true,           // onglet « Ranger » : raccourci pour mettre tes cartes récentes dans un de tes albums
+    modRanger: true,           // onglet « Albums » : tes cartes proposées pour le bon album (règles du script perso)
   };
   const RARITIES = ['C', 'PC', 'R', 'SR', 'UR', 'L'];
   const RARITY_LABEL = { C: 'Commune', PC: 'Peu commune', R: 'Rare', SR: 'Super rare', UR: 'Ultra rare', L: 'Légendaire' };
@@ -446,6 +446,8 @@
   .wk-ratios label{display:inline-flex;align-items:center;gap:4px;margin:0}
   .wk-ratios input{width:64px}
   .wk-refresh{margin:0 0 8px;padding:6px 8px;border-radius:8px;background:#ffffff0a;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  details.wk-af{border-top:1px solid #ffffff14;padding:4px 0}
+  details.wk-af summary{cursor:pointer;padding:4px 0}
   .wk-panel h4{margin:14px 0 6px;color:#f5d36b;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
   `;
   const style = document.createElement('style'); style.textContent = css; document.head.appendChild(style);
@@ -830,7 +832,7 @@
     if (settings.modRelist) tabs.push(['invendues', 'Invendues']);
     if (settings.tabPaquets) tabs.push(['paquets', 'Paquets']);
     if (settings.modMusee) tabs.push(['musee', 'Musée']);
-    if (settings.modRanger) tabs.push(['ranger', 'Ranger']);
+    if (settings.modRanger) tabs.push(['albums', 'Albums']);
     tabs.push(['reglages', 'Réglages']);
     if (window.__merlinClan && window.__merlinClan.ok()) tabs.unshift(['clan', 'Clan']);
     if (!panel) {
@@ -847,7 +849,7 @@
     header.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === activeTab));
     const body = panel.querySelector('.wk-body');
     body.innerHTML = '<p class="wk-muted">Chargement…</p>';
-    ({ ventes: renderVentes, invendues: renderUnsold, paquets: renderPackStats, musee: renderMusee, ranger: renderRanger, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
+    ({ ventes: renderVentes, invendues: renderUnsold, paquets: renderPackStats, musee: renderMusee, albums: renderAlbums, chaine: renderChain, tri: renderTri, clan: b => window.__merlinClan.render(b), reglages: renderReglages })[activeTab](body).catch(err => { body.innerHTML = `<p>Erreur : ${err.message}</p>`; });
   }
 
   async function renderPackStats(body) {
@@ -1085,7 +1087,7 @@
       <label class="chk"><input type="checkbox" id="wk-musee" ${settings.modMusee ? 'checked' : ''}> Onglet <b>Musée</b> (quête de la semaine, tes cartes qui manquent au musée, réserve, envoi à Merlin)</label>
       <label class="chk" style="margin-left:24px"><input type="checkbox" id="wk-musee-pop" ${settings.museePopup ? 'checked' : ''}> … et encadré « Pour le musée » à l'ouverture d'un paquet</label>
       <label style="margin-left:24px">Mot-clé de ton album de réserve : <input type="text" id="wk-musee-kw" value="${esc(settings.museeKeyword || 'Musée')}" style="width:120px;background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:8px;padding:4px"> <span class="wk-muted">(il suffit qu'il soit dans le titre)</span></label>
-      <label class="chk"><input type="checkbox" id="wk-ranger" ${settings.modRanger ? 'checked' : ''}> Onglet <b>Ranger</b> (raccourci : mettre tes cartes récentes dans un de tes albums)</label>
+      <label class="chk"><input type="checkbox" id="wk-ranger" ${settings.modRanger ? 'checked' : ''}> Onglet <b>Albums</b> (tes cartes proposées pour le bon album, « Tout ajouter », progression)</label>
       <h4>Bouton</h4>
       <label class="chk"><input type="checkbox" id="wk-lock" ${settings.fabLock ? 'checked' : ''}> Verrouiller le bouton à sa place (on ne peut plus le déplacer)</label>
       <p><button class="wk-mini" type="button" id="wk-fab-reset">Remettre le bouton en bas à droite</button> <span class="wk-muted">Il reste toujours visible, même si tu redimensionnes la fenêtre.</span></p>
@@ -1264,14 +1266,101 @@
   }
 
   // Albums perso (les tiens) : même façon de ranger que ton script perso (POST /api/albums/{id}/cards)
-  const MYALB_KEY = 'precurseurs.myAlbums.v1';
-  let myAlbums = loadJSON(localStorage, MYALB_KEY, null);   // { at, list: [{ id, title }] }
-  async function loadMyAlbums(force = false) {
-    if (!force && myAlbums && Date.now() - myAlbums.at < 6 * 3600e3) return myAlbums;
-    const d = await getJSON('/api/albums');
-    myAlbums = { at: Date.now(), list: (d.albums || []).map(a => ({ id: a.id, title: a.title })) };
-    saveJSON(localStorage, MYALB_KEY, myAlbums);
-    return myAlbums;
+  const MYALB_KEY = 'precurseurs.myAlbums.v2';
+  let myAlbums = loadJSON(localStorage, MYALB_KEY, null);   // { at, full, list: [{ id, title, key, ids: [page_id], miss: [page_id] }] }
+  let myAlbumsLoading = null;
+  // full = false : seulement la liste (titres) ; full = true : aussi le contenu de chaque album (onglet Albums), au rythme réglé
+  async function loadMyAlbums(force = false, onProgress, full = false) {
+    if (!force && myAlbums && Date.now() - myAlbums.at < 6 * 3600e3 && (!full || myAlbums.full)) return myAlbums;
+    if (myAlbumsLoading) return myAlbumsLoading;
+    myAlbumsLoading = (async () => {
+      const d = await getJSON('/api/albums');
+      const albums = d.albums || [], list = [];
+      const prev = new Map(((myAlbums && myAlbums.list) || []).map(a => [a.id, a]));
+      for (let i = 0; i < albums.length; i++) {
+        const a = albums[i];
+        let ids = (prev.get(a.id) || {}).ids || [], miss = (prev.get(a.id) || {}).miss || [];
+        if (full) {
+          try { const sl = (await getJSON('/api/albums/' + a.id)).slots || []; ids = sl.map(x => x.page_id); miss = sl.filter(x => !x.owned).map(x => x.page_id); } catch {}
+          onProgress && onProgress(i + 1, albums.length);
+          if (i + 1 < albums.length) await sleep(settings.delayMs);
+        }
+        list.push({ id: a.id, title: a.title, key: ruleKey(a.title), ids, miss });
+      }
+      myAlbums = { at: Date.now(), full: full || !!(myAlbums && myAlbums.full), list };
+      saveJSON(localStorage, MYALB_KEY, myAlbums);
+      return myAlbums;
+    })().finally(() => { myAlbumsLoading = null; });
+    return myAlbumsLoading;
+  }
+
+  // ── Règles de rangement : reprises telles quelles du script perso (onglet « Albums ») ──
+  // Règles par album (sur la description de la carte, ou son intro si elle n'en a pas) + albums nommés d'après
+  // une série/un film (« Saison 3 de Friends » → album « Friends »). On ne propose que les albums qui ne
+  // contiennent pas déjà la carte. L'ajout se fait uniquement au clic sur « Ajouter » (même requête que le jeu).
+  const descOf = c => (c.description || (c.intro || '').slice(0, 220) || '');
+  const ADULT = /pornograph|films? (pour adultes|x\b)/i;
+  const isPerso = d => /personnage|duo de personnages/i.test(d);
+  const isSeason = c => /^saison \d+|^liste des épisodes/i.test(c.title || '') || /^saison|épisode/i.test(c.description || '');
+  const ALBUM_RULES = {
+    'film': c => { const d = descOf(c); return !isPerso(d) && !ADULT.test(d) && /^(film|téléfilm|court[- ]métrage|long[- ]métrage)\b|\bfilm (américain|français|britannique|italien|allemand|japonais|espagnol|coréen|indien|réalisé|de |d['’])|^\S.* est un (film|téléfilm)\b/i.test(d); },
+    'serie': c => { const d = descOf(c); return !isPerso(d) && !isSeason(c) && /(série télévisée|série de télévision|sitcom|feuilleton télévisé|série d'animation|série animée|web-série)/i.test(d); },
+    'acteurs francais': c => { const d = c.description || ''; return !ADULT.test(d) && /(acteur|actrice|comédien|comédienne|doubleur|doubleuse|humoriste|réalisateur|réalisatrice|cinéaste)/i.test(d) && /(français|française|franco-)/i.test(d); },
+    'acteurs internationaux': c => { const d = c.description || ''; return !ADULT.test(d) && /(acteur|actrice|comédien|comédienne|doubleur|doubleuse|humoriste)/i.test(d) && !/(français|française|franco-)/i.test(d) && !/^(chanteu|rappeu|auteur-compositeur|auteure compositrice)/i.test(d); },
+    'realisateurs': c => { const d = c.description || ''; return !ADULT.test(d) && !isPerso(d) && /(réalisateur|réalisatrice|cinéaste|metteur en scène)/i.test(d) && !/^(film|téléfilm|série|court)/i.test(d); },
+    'chanteurs et musiciens': c => { const d = c.description || ''; return !isPerso(d) && !/^(album|chanson|single|compilation)/i.test(d) && (/^(chanteu|rappeu|auteur-compositeur|auteure compositrice|musicien|compositeur|compositrice|guitariste|pianiste|violoniste|batteu|dj\b|artiste lyrique)/i.test(d) || /^(duo|groupe|trio)\b.*(musique|musical|rock|pop|rap|m[ée]tal|punk|jazz|reggae|\bDJ\b|électro|soul|folk|chanteu)/i.test(d) || (!/(acteur|actrice)/i.test(d) && /(chanteu|rappeu|musicien|groupe de musique|groupe de rock|groupe de pop|compositeu|\bDJ\b|guitariste|batteu|pianiste|bassiste|violoniste)/i.test(d))); },
+    'albums et chansons': c => { const d = c.description || ''; return /^(album|chanson|single|compilation)\b/i.test(d) && !/bande dessinée|série corto/i.test(d); },
+    'personnages de series': c => { const d = descOf(c); return isPerso(d) && /(série|sitcom|feuilleton|animé)/i.test(d) && !/série de films|saga/i.test(d); },
+    'personnages de films': c => { const d = descOf(c); return isPerso(d) && /(film|saga|cinéma)/i.test(d); },
+  };
+  const CATEGORY_BY_SERIES = new Set(['serie', 'personnages de series']);
+  const EXCLUSIVE = [['acteurs francais', 'acteurs internationaux']];   // une carte déjà rangée dans l'un n'est pas proposée pour l'autre
+  function ruleKey(t) { return norm(t).replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+  const ruleName = k => ALBUM_RULES[k] ? k : ALBUM_RULES[k.replace(/s$/, '')] ? k.replace(/s$/, '') : null;
+  const cardKeys = card => ({ t: ruleKey(card.title), d: ' ' + ruleKey(card.description || '') + ' ', raw: norm(card.title).trim() });
+  const namedMatch = (ck, a) => {
+    const key = a.key, x = albIdx(a);
+    if (!x.named) return false;
+    if (ck.t === key || (ck.raw.startsWith(key) && /^\s*[(:,]/.test(ck.raw.slice(key.length)))) return true;
+    if (/^(saison|saisons|liste des episodes|episodes|personnages|univers|film|films)\b/.test(ck.t) && x.kre.test(ck.t)) return true;
+    return x.dre.test(ck.d) && /(personnage|saison|episode|acteur|actrice|serie|film|saga)/.test(ck.d);
+  };
+  const albIdxMap = new WeakMap();
+  function albIdx(a) {
+    let x = albIdxMap.get(a);
+    if (x && x.nIds === a.ids.length && x.nMiss === (a.miss || []).length) return x;
+    const e = (a.key || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rn = ruleName(a.key || '');
+    x = { ids: new Set(a.ids), miss: new Set(a.miss || []), nIds: a.ids.length, nMiss: (a.miss || []).length, rn,
+      named: !rn && (a.key || '').length >= 4,
+      kre: new RegExp('(^|\\b)' + e + '(\\b|$)'),
+      dre: new RegExp(' (serie|serie televisee|serie de television|saga|franchise|film|films|sitcom|anime|manga|univers|de|du|des|d) ' + e + ' ') };
+    albIdxMap.set(a, x);
+    return x;
+  }
+  // Cartes écartées des propositions (croix ✕)
+  const IGNORE_KEY = 'precurseurs.albumIgnore.v1';
+  let ignoreSet = null;
+  const ignored = () => ignoreSet || (ignoreSet = new Set(loadJSON(localStorage, IGNORE_KEY, [])));
+  function ignoreForAlbums(pageId) { const s = new Set(loadJSON(localStorage, IGNORE_KEY, [])); s.add(pageId); saveJSON(localStorage, IGNORE_KEY, [...s]); ignoreSet = s; }
+  // Albums (de toi) où la carte pourrait aller et où elle n'est pas encore (l'album de réserve du musée est géré à part)
+  function albumFits(card) {
+    if (!myAlbums || !card || !card.page_id) return [];
+    if (ignored().has(card.page_id)) return [];
+    const pid = card.page_id, ck = cardKeys(card), ra = reserveAlbum();
+    const named = [], cat = [];
+    let inNamed = false;
+    for (const a of myAlbums.list) {
+      if (ra && a.id === ra.id) continue;
+      const x = albIdx(a);
+      if (x.ids.has(pid)) { if (x.named && !inNamed && namedMatch(ck, a)) inNamed = true; continue; }
+      const rule = x.rn && ALBUM_RULES[x.rn];
+      if (rule) { try { if (rule(card) && !EXCLUSIVE.some(g => g.includes(x.rn) && myAlbums.list.some(o => o !== a && g.includes(albIdx(o).rn) && albIdx(o).ids.has(pid)))) cat.push({ a, key: x.rn }); } catch {} continue; }
+      if (namedMatch(ck, a)) named.push(a);
+    }
+    const out = named.slice();
+    for (const x of cat) { if ((named.length || inNamed) && CATEGORY_BY_SERIES.has(x.key)) continue; out.push(x.a); }
+    return out.filter((a, k, arr) => arr.indexOf(a) === k);
   }
   const reserveAlbum = () => {
     const kw = norm(settings.museeKeyword || 'Musée').trim();
@@ -1397,28 +1486,59 @@
     relayMusee().catch(() => {});
   }
 
-  // Onglet « Ranger » : tes cartes les plus récentes, et un album au choix pour chacune (un clic = une carte rangée)
-  async function renderRanger(body) {
-    body.innerHTML = '<p class="wk-muted">Lecture de tes cartes récentes et de tes albums…</p>';
-    const [albs, recent] = await Promise.all([loadMyAlbums(), getJSON('/api/collection/stacks?sort=recent').then(d => d.stacks || [])]);
-    if (settings.modMusee) await loadReserve().catch(() => null);
+  // Onglet « Albums » (repris du script perso) : toute la collection, chaque carte proposée pour le bon album,
+  // groupée par album, avec « Ajouter », « Tout ajouter », ✕ (ne plus proposer) et la progression de chaque album.
+  // Les cartes qui manquent au musée sont proposées pour l'album de réserve. Rien n'est ajouté sans ton clic.
+  async function renderAlbums(body) {
+    body.innerHTML = '<p class="wk-muted" id="wk-af-st">Lecture de tes albums…</p>';
+    const st = () => body.querySelector('#wk-af-st');
+    await loadMyAlbums(false, (d, t) => { if (st()) st().textContent = `Lecture de tes albums au rythme réglé… ${d}/${t}`; }, true);
+    if (settings.modMusee) { await loadMusee().catch(() => null); await loadReserve().catch(() => null); }
+    if (st()) st().textContent = 'Lecture de ta collection…';
+    const coll = await getCollection();
     if (!document.body.contains(body)) return;
-    const need = settings.modMusee ? museeNeeded() : new Map();
     const ra = settings.modMusee ? reserveAlbum() : null;
-    const pack = window.__wkLastPack && Date.now() - window.__wkLastPack.at < 30 * 60e3 ? new Set(window.__wkLastPack.cards.map(c => c.page_id)) : new Set();
-    const list = recent.slice(0, 40).sort((a, b) => (pack.has(b.page_id) - pack.has(a.page_id)));
-    const opts = albs.list.slice().sort((a, b) => (ra && b.id === ra.id) - (ra && a.id === ra.id) || a.title.localeCompare(b.title, 'fr')).map(a => `<option value="${a.id}">${esc(a.title)}</option>`).join('');
-    body.innerHTML = `<p class="wk-muted">Tes ${list.length} dernières cartes${pack.size ? ' (celles du dernier paquet en premier)' : ''}. Choisis un album, puis « Ranger ». Rien n'est rangé sans ton clic.</p>
-      ${albs.list.length ? list.map(c => `<div class="wk-row" style="grid-template-columns:1fr auto auto"><div><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span><span class="t">${esc(c.title)}</span>${pack.has(c.page_id) ? ' <span class="wk-muted">· paquet</span>' : ''}${need.has(c.page_id) ? `<div class="d">🏛️ manque au musée : ${need.get(c.page_id).map(esc).join(', ')}</div>` : ''}</div>
-        <select data-sel="${c.page_id}" style="background:#0b1a2e;color:#e8e3d6;border:1px solid #ffffff22;border-radius:6px;padding:3px;max-width:170px">${need.has(c.page_id) && ra ? opts.replace(`value="${ra.id}"`, `value="${ra.id}" selected`) : opts}</select>
-        <button class="wk-mini" data-rg="${c.page_id}">Ranger</button></div>`).join('') : '<p class="wk-muted">Tu n\'as pas encore d\'album perso.</p>'}
-      <p><button class="wk-mini" id="wk-rg-re">Relire mes albums</button></p>`;
-    body.querySelectorAll('[data-rg]').forEach(b => b.onclick = async () => {
-      const id = Number(b.dataset.rg), alb = Number(body.querySelector(`[data-sel="${id}"]`).value);
+    const need = settings.modMusee ? museeNeeded() : new Map();
+    const inReserve = new Set(ra && reserve && reserve.albumId === ra.id ? reserve.ids : []);
+    const groups = new Map();
+    const museeGroup = ra ? { a: ra, cards: [], musee: true } : null;
+    for (const c of coll) {
+      if (museeGroup && need.has(c.page_id) && !inReserve.has(c.page_id) && !ignored().has(c.page_id)) museeGroup.cards.push(c);
+      for (const a of albumFits(c)) { if (!groups.has(a.id)) groups.set(a.id, { a, cards: [] }); groups.get(a.id).cards.push(c); }
+    }
+    const order = RARITIES.slice().reverse();
+    const list = [...groups.values()].sort((x, y) => y.cards.length - x.cards.length);
+    if (museeGroup && museeGroup.cards.length) list.unshift(museeGroup);
+    const prog = a => a && Array.isArray(a.ids) ? { have: Math.max(0, a.ids.length - (a.miss || []).length), tot: a.ids.length } : null;
+    const progStr = a => { const p = prog(a); return p && p.tot ? ` <span class="wk-muted">(${p.have} sur ${p.tot})</span>` : ''; };
+    const progAll = () => { const l = myAlbums.list.filter(a => a.ids.length).map(a => ({ a, ...prog(a) })).sort((x, y) => y.have / y.tot - x.have / x.tot);
+      return l.length ? `<details class="wk-af"><summary><b>📊 Progression de tes albums</b> · ${l.length}</summary>` + l.map(x => `<div class="wk-row" style="grid-template-columns:1fr auto"><div>${esc(x.a.title)}<div style="height:4px;border-radius:4px;background:#ffffff14;margin-top:3px"><div style="height:4px;border-radius:4px;background:#f5d36b;width:${Math.round(100 * x.have / x.tot)}%"></div></div></div><div class="n">${x.have} sur ${x.tot}</div></div>`).join('') + '</details>' : ''; };
+    const relire = `<button class="wk-mini" id="wk-af-re">Relire mes albums</button>`;
+    const museeHelp = settings.modMusee && !ra ? '<p class="wk-muted">🏛️ Crée ton album de réserve du musée (voir l\'onglet Musée) pour que les cartes du musée y soient proposées.</p>' : '';
+    if (!list.length) {
+      body.innerHTML = `<p>Aucune carte à ranger : tes albums sont à jour.</p>${museeHelp}<p class="wk-muted">Albums relus ${sinceStr(myAlbums.at)}. ${relire}</p>${progAll()}`;
+    } else {
+      body.innerHTML = `<p class="wk-muted">${list.reduce((n, g) => n + g.cards.length, 0)} propositions dans ${list.length} albums. Rien n'est ajouté sans ton clic. ${relire}</p>${museeHelp}` +
+        list.map(g => { g.cards.sort((x, y) => order.indexOf(x.best_rarity) - order.indexOf(y.best_rarity)); return `<details class="wk-af" data-alb="${g.a.id}"><summary><b>${g.musee ? '🏛️ ' : ''}${esc(g.a.title)}</b>${g.musee ? ' <span class="wk-muted">(cartes qui manquent au musée)</span>' : progStr(g.a)} · ${g.cards.length} carte${g.cards.length > 1 ? 's' : ''} <button class="wk-mini" data-all="${g.a.id}">Tout ajouter</button></summary>` +
+          g.cards.map(c => `<div class="wk-row wk-af-row" style="grid-template-columns:1fr auto" data-p="${c.page_id}"><span><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span> ${esc(c.title)} <span class="wk-muted">${g.musee ? 'manque à : ' + (need.get(c.page_id) || []).map(esc).join(', ') : esc((c.description || '').slice(0, 60))}</span></span><span><button class="wk-mini" data-add="${c.page_id}">Ajouter</button> <button class="wk-mini" data-ign="${c.page_id}" title="Ne plus proposer cette carte">✕</button></span></div>`).join('') + '</details>'; }).join('') + progAll();
+    }
+    body.querySelector('#wk-af-re').onclick = async () => { body.innerHTML = '<p class="wk-muted">Relecture de tes albums au rythme réglé…</p>'; await loadMyAlbums(true, null, true).catch(() => {}); await loadReserve(true).catch(() => {}); openPanel('albums'); };
+    const after = (aid, ids) => { const a = myAlbums.list.find(x => x.id === aid); if (a) { for (const id of ids) if (!a.ids.includes(id)) a.ids.push(id); saveJSON(localStorage, MYALB_KEY, myAlbums); } };
+    body.querySelectorAll('[data-add]').forEach(b => b.onclick = async () => {
+      const aid = Number(b.closest('details').dataset.alb), id = Number(b.dataset.add);
       b.disabled = true; b.textContent = '…';
-      try { await addToAlbum(alb, [id]); b.textContent = '✓ rangée'; } catch (e) { b.textContent = '⚠ ' + e.message; b.disabled = false; }
+      try { await addToAlbum(aid, [id]); after(aid, [id]); b.closest('.wk-af-row').remove(); } catch (e) { b.textContent = '⚠'; b.title = e.message; }
     });
-    body.querySelector('#wk-rg-re').onclick = async () => { await loadMyAlbums(true).catch(() => {}); openPanel('ranger'); };
+    body.querySelectorAll('[data-ign]').forEach(b => b.onclick = () => { ignoreForAlbums(Number(b.dataset.ign)); body.querySelectorAll(`.wk-af-row[data-p="${b.dataset.ign}"]`).forEach(r => r.remove()); });
+    body.querySelectorAll('[data-all]').forEach(b => b.onclick = async ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      const det = b.closest('details'); const ids = [...det.querySelectorAll('.wk-af-row')].map(r => Number(r.dataset.p));
+      if (!ids.length) return;
+      const aid = Number(b.dataset.all);
+      b.disabled = true; b.textContent = `Ajout de ${ids.length}…`;
+      try { for (let i = 0; i < ids.length; i += 50) { await addToAlbum(aid, ids.slice(i, i + 50)); after(aid, ids.slice(i, i + 50)); } det.remove(); } catch (e) { b.textContent = '⚠ ' + e.message; }
+    });
+    if (museeGroup) relayMusee().catch(() => {});
   }
 
   // Encadré « Pour le musée » à l'ouverture d'un paquet (option, décochée par défaut)
