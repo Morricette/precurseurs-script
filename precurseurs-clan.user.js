@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.11.3
+// @version      0.11.4
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1413,12 +1413,16 @@
     const need = museeNeeded();
     const actif = museeQuestActive();
     const poses = [];   // plus envoyé : seul le score de quête du jeu (« 2 sur 3 ») compte, pas les cartes posées avant la quête
-    const sig = JSON.stringify([actif && musee.semaine, poses.length, r.length]);
+    // Score de quête de tout le clan, lu dans la liste des membres du jeu (petit logo musée : cartes posées pour la quête)
+    let membres = [];
+    if (actif) { try { const j = await getJSON(`/api/clans/${encodeURIComponent(musee.slug)}`); membres = (j.members || []).map(m => ({ pseudo: m.username, n: Number(m.musee) || 0 })); } catch {} }
+    const sig = JSON.stringify([actif && musee.semaine, poses.length, r.length, membres.map(m => m.n)]);
     const last = loadJSON(localStorage, 'precurseurs.museeRelay.v1', {});
     if (last.sig === sig && Date.now() - (last.at || 0) < 30 * 60e3) return;
     const res = await window.__merlinRelay('/api/musee', {
       semaine: actif ? { miennes: musee.semaine.miennes, plafond: musee.semaine.plafond } : null,   // pas de quête active : aucun rapport
       poses,
+      membres,   // le relevé d'un seul script suffit pour tout le clan
       reserve: r.filter(id => need.has(id)).map(id => { const c = musee.cases.find(x => x.page_id === id); return { page_id: id, title: c ? c.title : '', albums: need.get(id) }; }),
     });
     if (res && res.ok) saveJSON(localStorage, 'precurseurs.museeRelay.v1', { sig, at: Date.now() });
@@ -1464,7 +1468,7 @@
       ${coll ? (mine.map(row).join('') || '<p class="wk-muted">Aucune pour l\'instant.</p>') : '<p class="wk-muted">Collection indisponible.</p>'}
       ${actif && ok ? `<h4>Quête du musée de la semaine</h4>
       ${(etat.compteurs || []).map(r => `<div class="wk-row" style="grid-template-columns:1fr auto"><span class="t">${esc(r.pseudo)}</span><span class="n">${r.n >= (s.plafond || 3) ? '✅' : '⏳'} ${Math.min(r.n, s.plafond || 3)}/${s.plafond || 3}</span></div>`).join('') || '<p class="wk-muted">Personne pour l\'instant.</p>'}
-      <p class="wk-muted">Score de quête lu dans le jeu par le script de chacun : un membre sans la version 0.11.3 n'apparaît pas encore.</p>` : ''}
+      <p class="wk-muted">Score de quête lu dans la liste des membres du jeu : un seul script à jour suffit pour tout le clan.</p>` : ''}
       <p class="wk-muted">Le script ne pose jamais de carte au musée à ta place : « Poser › » ouvre la bonne salle, c'est toi qui cliques.</p>`;
     const bar = document.createElement('p'); bar.className = 'wk-muted wk-refresh';
     bar.innerHTML = `Musée lu ${sinceStr(m.at)} <button class="wk-mini" type="button">Actualiser</button>`;
