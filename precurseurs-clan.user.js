@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.11.1
+// @version      0.11.2
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1270,28 +1270,42 @@
   let myAlbums = loadJSON(localStorage, MYALB_KEY, null);   // { at, full, list: [{ id, title, key, ids: [page_id], miss: [page_id] }] }
   let myAlbumsLoading = null;
   // full = false : seulement la liste (titres) ; full = true : aussi le contenu de chaque album (onglet Albums), au rythme réglé
+  // Lecture gardée 24 h. Quand on relit, seuls les albums qui ont changé (date de mise à jour, nombre de cases ou de cartes
+  // possédées) sont rouverts, au rythme réglé : les autres reprennent ce qui était déjà lu (1 seule requête si rien n'a bougé).
+  const albSig = a => [a.updated_at || '', a.slots ?? '', a.owned ?? ''].join('|');
   async function loadMyAlbums(force = false, onProgress, full = false) {
-    if (!force && myAlbums && Date.now() - myAlbums.at < 6 * 3600e3 && (!full || myAlbums.full)) return myAlbums;
+    if (!force && myAlbums && Date.now() - myAlbums.at < 24 * 3600e3 && (!full || myAlbums.full)) return myAlbums;
     if (myAlbumsLoading) return myAlbumsLoading;
     myAlbumsLoading = (async () => {
       const d = await getJSON('/api/albums');
       const albums = d.albums || [], list = [];
       const prev = new Map(((myAlbums && myAlbums.list) || []).map(a => [a.id, a]));
-      for (let i = 0; i < albums.length; i++) {
-        const a = albums[i];
-        let ids = (prev.get(a.id) || {}).ids || [], miss = (prev.get(a.id) || {}).miss || [];
-        if (full) {
+      const wasFull = !!(myAlbums && myAlbums.full);
+      const toRead = full ? albums.filter(a => { const p = prev.get(a.id); return !wasFull || !p || p.sig !== albSig(a); }) : [];
+      const read = new Set(toRead.map(a => a.id));
+      let n = 0;
+      for (const a of albums) {
+        const p = prev.get(a.id) || {};
+        let ids = p.ids || [], miss = p.miss || [];
+        if (read.has(a.id)) {
           try { const sl = (await getJSON('/api/albums/' + a.id)).slots || []; ids = sl.map(x => x.page_id); miss = sl.filter(x => !x.owned).map(x => x.page_id); } catch {}
-          onProgress && onProgress(i + 1, albums.length);
-          if (i + 1 < albums.length) await sleep(settings.delayMs);
+          n++; onProgress && onProgress(n, toRead.length);
+          if (n < toRead.length) await sleep(settings.delayMs);
         }
-        list.push({ id: a.id, title: a.title, key: ruleKey(a.title), ids, miss });
+        list.push({ id: a.id, title: a.title, key: ruleKey(a.title), ids, miss, sig: full || wasFull ? albSig(a) : p.sig });
       }
-      myAlbums = { at: Date.now(), full: full || !!(myAlbums && myAlbums.full), list };
+      myAlbums = { at: Date.now(), full: full || wasFull, list, relus: toRead.length };
       saveJSON(localStorage, MYALB_KEY, myAlbums);
       return myAlbums;
     })().finally(() => { myAlbumsLoading = null; });
     return myAlbumsLoading;
+  }
+  // En arrière-plan, à l'ouverture du jeu : remet les albums à jour (seulement ceux qui ont changé), pour que l'onglet
+  // Albums s'ouvre tout de suite. Une fois par heure au plus ; le script laisse toujours la priorité aux chargements du jeu.
+  function albumsBackground() {
+    if (!settings.modRanger) return;
+    if (myAlbums && myAlbums.full && Date.now() - myAlbums.at < 3600e3) return;
+    loadMyAlbums(true, null, true).catch(() => {});
   }
 
   // ── Règles de rangement : reprises telles quelles du script perso (onglet « Albums ») ──
@@ -1492,7 +1506,7 @@
   async function renderAlbums(body) {
     body.innerHTML = '<p class="wk-muted" id="wk-af-st">Lecture de tes albums…</p>';
     const st = () => body.querySelector('#wk-af-st');
-    await loadMyAlbums(false, (d, t) => { if (st()) st().textContent = `Lecture de tes albums au rythme réglé… ${d}/${t}`; }, true);
+    await loadMyAlbums(false, (d, t) => { if (st()) st().textContent = `Lecture des albums nouveaux ou modifiés, au rythme réglé… ${d}/${t}`; }, true);
     if (settings.modMusee) { await loadMusee().catch(() => null); await loadReserve().catch(() => null); }
     if (st()) st().textContent = 'Lecture de ta collection…';
     const coll = await getCollection();
@@ -1518,7 +1532,7 @@
     if (!list.length) {
       body.innerHTML = `<p>Aucune carte à ranger : tes albums sont à jour.</p>${museeHelp}<p class="wk-muted">Albums relus ${sinceStr(myAlbums.at)}. ${relire}</p>${progAll()}`;
     } else {
-      body.innerHTML = `<p class="wk-muted">${list.reduce((n, g) => n + g.cards.length, 0)} propositions dans ${list.length} albums. Rien n'est ajouté sans ton clic. ${relire}</p>${museeHelp}` +
+      body.innerHTML = `<p class="wk-muted">${list.reduce((n, g) => n + g.cards.length, 0)} propositions dans ${list.length} albums. Rien n'est ajouté sans ton clic.<br>Albums à jour ${sinceStr(myAlbums.at)} (remis à jour tout seuls en fond, seulement ceux qui changent). ${relire}</p>${museeHelp}` +
         list.map(g => { g.cards.sort((x, y) => order.indexOf(x.best_rarity) - order.indexOf(y.best_rarity)); return `<details class="wk-af" data-alb="${g.a.id}"><summary><b>${g.musee ? '🏛️ ' : ''}${esc(g.a.title)}</b>${g.musee ? ' <span class="wk-muted">(cartes qui manquent au musée)</span>' : progStr(g.a)} · ${g.cards.length} carte${g.cards.length > 1 ? 's' : ''} <button class="wk-mini" data-all="${g.a.id}">Tout ajouter</button></summary>` +
           g.cards.map(c => `<div class="wk-row wk-af-row" style="grid-template-columns:1fr auto" data-p="${c.page_id}"><span><span class="wk-pill" data-r="${esc(c.best_rarity)}">${esc(c.best_rarity)}</span> ${esc(c.title)} <span class="wk-muted">${g.musee ? 'manque à : ' + (need.get(c.page_id) || []).map(esc).join(', ') : esc((c.description || '').slice(0, 60))}</span></span><span><button class="wk-mini" data-add="${c.page_id}">Ajouter</button> <button class="wk-mini" data-ign="${c.page_id}" title="Ne plus proposer cette carte">✕</button></span></div>`).join('') + '</details>'; }).join('') + progAll();
     }
@@ -1609,6 +1623,7 @@
   // À l'ouverture d'un paquet, les cartes se retournent sans forcément ajouter d'éléments : on repasse régulièrement
   setInterval(() => { if (location.pathname.startsWith('/paquets')) { decoratePackCards(); renderMuseeBox().catch(() => {}); } }, 1500);
   // Musée : lu au plus toutes les 30 min, seulement là où il sert (marché, paquets, page du clan), puis envoyé à Merlin
+  setTimeout(albumsBackground, 15000);   // albums remis à jour en fond (seulement ceux qui ont changé)
   if (settings.modMusee && /^\/(marche|paquets|clans)/.test(location.pathname)) setTimeout(() => loadMusee().then(() => loadReserve()).then(relayMusee).catch(() => {}), 6000);
 })();
 
