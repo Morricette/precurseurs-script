@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Merlin
 // @namespace    precurseurs.wikingdom
-// @version      0.11.4
+// @version      0.11.5
 // @description  Script du clan Les Précurseurs, compagnon du bot Merlin : relais des quêtes vers le bot Discord, cote des cartes visibles, « ne jamais vendre » (bouton sur la fiche, mots-clés, Radar), musée du clan et rangement en album. Aucune vente ni enchère automatique : le clic final reste le tien.
 // @author       Morricette
 // @match        https://wikingdom.com/*
@@ -1378,12 +1378,22 @@
   }
   const reserveAlbum = () => {
     const kw = norm(settings.museeKeyword || 'Musée').trim();
-    return kw && myAlbums ? myAlbums.list.find(a => norm(a.title).includes(kw)) : null;
+    const src = albumList || myAlbums;
+    return kw && src ? src.list.find(a => norm(a.title).includes(kw)) : null;
   };
   const RESERVE_KEY = 'precurseurs.reserve.v1';
   let reserve = loadJSON(localStorage, RESERVE_KEY, null);   // { at, albumId, ids: [page_id] }
+  // Liste légère de tes albums (titres seulement, 1 requête) : ne dépend jamais de la grande lecture de l'onglet Albums,
+  // qui peut durer plusieurs minutes en fond (avant : l'onglet Musée l'attendait, d'où un chargement sans fin)
+  let albumList = null;   // { at, list: [{ id, title }] }
+  async function loadAlbumList(force = false) {
+    if (!force && albumList && Date.now() - albumList.at < 30 * 60e3) return albumList;
+    if (!force && myAlbums && Date.now() - myAlbums.at < 30 * 60e3) return (albumList = { at: myAlbums.at, list: myAlbums.list.map(a => ({ id: a.id, title: a.title })) });
+    const d = await getJSON('/api/albums');
+    return (albumList = { at: Date.now(), list: (d.albums || []).map(a => ({ id: a.id, title: a.title })) });
+  }
   async function loadReserve(force = false) {
-    await loadMyAlbums(force);
+    await loadAlbumList(force);
     const a = reserveAlbum();
     if (!a) { reserve = null; return null; }
     if (!force && reserve && reserve.albumId === a.id && Date.now() - reserve.at < 30 * 60e3) return reserve;
@@ -1431,9 +1441,13 @@
   async function renderMusee(body) {
     if (!musee) body.innerHTML = '<p class="wk-muted">Lecture du musée du clan au rythme réglé…</p>';
     const m = await loadMusee(false, (i, n) => { const el = body.querySelector('#wk-mu-prog'); if (el) el.textContent = `${i}/${n}`; else body.innerHTML = `<p class="wk-muted">Lecture du musée du clan : <span id="wk-mu-prog">${i}/${n}</span> albums…</p>`; });
+    const step = t => { if (document.body.contains(body)) body.innerHTML = `<p class="wk-muted">${t}</p>`; };
+    step('Lecture de ton album de réserve…');
     await loadReserve().catch(() => null);
+    if (!mem.collection) step('Lecture de ta collection (une fois toutes les 30 min)…');
     const coll = mem.collection || await getCollection().catch(() => null);
     if (!document.body.contains(body)) return;
+    step('Question à Merlin (file d\'attente, réserves du clan)…');
     const need = museeNeeded();
     const ra = reserveAlbum();
     const inReserve = new Set(reserve && ra && reserve.albumId === ra.id ? reserve.ids : []);
@@ -1793,8 +1807,10 @@
   }
 
   function post(url, data) {
-    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
-      .then(r => r.json()).catch(() => ({ ok: false, erreur: 'bot injoignable' }));
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const t = ctl && setTimeout(() => ctl.abort(), 10000);   // Merlin injoignable : on n'attend jamais plus de 10 s
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), signal: ctl ? ctl.signal : undefined })
+      .then(r => r.json()).catch(() => ({ ok: false, erreur: 'bot injoignable' })).finally(() => t && clearTimeout(t));
   }
 
   function toast(msg) {
